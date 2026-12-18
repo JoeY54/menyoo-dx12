@@ -19,6 +19,10 @@ pub static CONTROLLER_SUPPORT: AtomicBool = AtomicBool::new(true);
 /// Menyoo menu is open (`default = false`, persisted under `[controls]`).
 pub static CONTROLLER_PASSTHROUGH_WHILE_OPEN: AtomicBool = AtomicBool::new(false);
 
+/// Lock-free master switch disabling all closed-menu controller shortcut chords (`default = false`,
+/// persisted under `[controls]`) while keeping controller menu navigation and open combo working.
+pub static DISABLE_PAD_SHORTCUTS: AtomicBool = AtomicBool::new(false);
+
 /// `#63`: Auto-claim newly spawned vehicles as Personal Vehicle (`default = false`).
 pub static AUTO_CLAIM_SPAWNED_VEHICLE: AtomicBool = AtomicBool::new(false);
 
@@ -609,6 +613,16 @@ pub fn controller_passthrough_while_open() -> bool {
 #[inline]
 pub fn set_controller_passthrough_while_open(on: bool) {
     CONTROLLER_PASSTHROUGH_WHILE_OPEN.store(on, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn disable_pad_shortcuts() -> bool {
+    DISABLE_PAD_SHORTCUTS.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn set_disable_pad_shortcuts(on: bool) {
+    DISABLE_PAD_SHORTCUTS.store(on, Ordering::Relaxed);
 }
 
 #[inline]
@@ -1449,6 +1463,7 @@ pub struct MenyooConfig {
     pub custom_header_path: String,
 
     pub sound_enabled: bool,
+    pub classic_cues: bool,
     pub sound_volume: u32,
 
     pub display_fps: bool,
@@ -1499,6 +1514,9 @@ pub struct MenyooConfig {
     /// `v4.2.9` (`@dsr1234`, `@blade707lavish`): Configurable controller combo preset for Cinematic Free Cam:
     /// `0 = Off`, `1 = RB + D-Pad Left` (default), `2 = RB + D-Pad Right`, `3 = LB + D-Pad Right`.
     pub detached_cam_pad_combo: u8,
+    /// `v4.3.2` (`GH #203`): Optional controller combo preset for Teleport to Waypoint:
+    /// `0 = Off` (default), `1 = RB + D-Pad Up`, `2 = LB + D-Pad Down`, `3 = RB + D-Pad Down`.
+    pub waypoint_pad_combo: u8,
     /// `v4.2.9` (`@scortyshow`): F9 primary mode (`0 = Object Spooner [Classic F9]`, `1 = Cinematic Free Cam`).
     pub f9_mode: u8,
 
@@ -1661,6 +1679,8 @@ pub struct MenyooConfig {
     pub controller_support: bool,
     /// Allow controller triggers & thumbsticks to pass through to the game while Menyoo is open.
     pub controller_passthrough_while_open: bool,
+    /// Disable all closed-menu controller shortcut chords while keeping menu navigation & open combo active.
+    pub disable_pad_shortcuts: bool,
     /// `#62`: Reopen Menyoo on the exact last visited submenu & highlighted row.
     pub remember_last_menu: bool,
     /// Show the HUD speedometer strictly while inside a vehicle.
@@ -1850,7 +1870,7 @@ pub fn parse_vk_any(v: &str) -> Option<u8> {
         }
     }
     match up.as_str() {
-        "NONE" | "UNBOUND" | "OFF" => Some(0),
+        "NONE" | "UNBOUND" | "OFF" | "DISABLED" | "FALSE" => Some(0),
         "SPACE" | "SPACEBAR" => Some(0x20),
         "CTRL" | "CONTROL" | "LCTRL" | "RCTRL" => Some(0x11),
         "SHIFT" | "LSHIFT" | "RSHIFT" => Some(0x10),
@@ -1928,6 +1948,7 @@ impl Default for MenyooConfig {
             custom_font_path: String::new(),
             custom_header_path: String::new(),
             sound_enabled: true,
+            classic_cues: false,
             sound_volume: 75,
             display_fps: false,
             display_telemetry: false,
@@ -1970,6 +1991,7 @@ impl Default for MenyooConfig {
             freecam_auto_hide_hud: true,
             detached_cam_qe_ud: true,
             detached_cam_pad_combo: 0, // Off (opt-in; enable RB+Left / RB+Right / LB+Right in Controls)
+            waypoint_pad_combo: 0,     // Off (opt-in; enable RB+Up / LB+Down / RB+Down in Controls)
             f9_mode: 0, // 0 = Object Spooner (Classic F9), 1 = Cinematic Free Cam
             disable_all_npcs: false,
             disable_all_traffic: false,
@@ -2067,6 +2089,7 @@ impl Default for MenyooConfig {
             veh_infinite_nitro: false,
             controller_support: true,
             controller_passthrough_while_open: false,
+            disable_pad_shortcuts: false,
             remember_last_menu: false,
             speedo_in_vehicle_only: false,
             speedo_in_fp: true,
@@ -2423,6 +2446,7 @@ impl MenyooConfig {
                     cfg.custom_font_path = sanitize_custom_font_path(v);
                 }
                 ("audio", "enabled") => cfg.sound_enabled = b(),
+                ("audio", "classic_cues") => cfg.classic_cues = b(),
                 ("audio", "volume") => {
                     if let Ok(vol) = v.parse::<u32>() {
                         cfg.sound_volume = vol.min(100);
@@ -2477,10 +2501,37 @@ impl MenyooConfig {
                 }
                 ("freecam", "detached_cam_hotkey")
                 | ("freecam", "detached_cam_hotkey_vk")
+                | ("freecam", "spooner_hotkey")
+                | ("freecam", "f9_hotkey")
                 | ("camera", "detached_cam_hotkey")
-                | ("camera", "detached_cam_hotkey_vk") => {
+                | ("camera", "detached_cam_hotkey_vk")
+                | ("camera", "spooner_hotkey")
+                | ("camera", "f9_hotkey")
+                | ("settings", "detached_cam_hotkey")
+                | ("settings", "detached_cam_hotkey_vk")
+                | ("settings", "spooner_hotkey")
+                | ("settings", "f9_hotkey")
+                | ("controls", "detached_cam_hotkey")
+                | ("controls", "detached_cam_hotkey_vk")
+                | ("controls", "spooner_hotkey")
+                | ("controls", "f9_hotkey")
+                | ("spooner", "detached_cam_hotkey")
+                | ("spooner", "detached_cam_hotkey_vk")
+                | ("spooner", "spooner_hotkey")
+                | ("spooner", "f9_hotkey")
+                | ("keybinds", "detached_cam_hotkey")
+                | ("keybinds", "detached_cam_hotkey_vk")
+                | ("keybinds", "spooner_hotkey")
+                | ("keybinds", "f9_hotkey")
+                | ("", "detached_cam_hotkey")
+                | ("", "detached_cam_hotkey_vk")
+                | ("", "spooner_hotkey")
+                | ("", "f9_hotkey") => {
                     let t = v.trim().to_ascii_uppercase();
-                    if t == "NONE" || t == "OFF" || t == "0" || t == "DISABLED" {
+                    if matches!(
+                        t.as_str(),
+                        "NONE" | "OFF" | "0" | "0X0" | "0X00" | "DISABLED" | "UNBOUND" | "FALSE"
+                    ) {
                         cfg.detached_cam_hotkey_vk = 0;
                     } else if let Some(vk) = parse_vk_any(v) {
                         cfg.detached_cam_hotkey_vk = vk;
@@ -2777,7 +2828,11 @@ impl MenyooConfig {
                 ("settings", "block_all_game_input_while_open")
                 | ("gameplay", "block_all_game_input_while_open")
                 | ("controls", "block_all_game_input_while_open")
-                | ("", "block_all_game_input_while_open") => {
+                | ("", "block_all_game_input_while_open")
+                | ("settings", "block_all_game_input")
+                | ("gameplay", "block_all_game_input")
+                | ("controls", "block_all_game_input")
+                | ("", "block_all_game_input") => {
                     cfg.block_all_game_input_while_open = b();
                 }
                 ("controls", "pad_open_combo_enabled")
@@ -3302,6 +3357,27 @@ impl MenyooConfig {
                 | ("settings", "controller_passthrough_while_open") => {
                     cfg.controller_passthrough_while_open = b();
                 }
+                ("controls", "disable_pad_shortcuts")
+                | ("settings", "disable_pad_shortcuts")
+                | ("", "disable_pad_shortcuts") => {
+                    cfg.disable_pad_shortcuts = b();
+                }
+                ("controls", "waypoint_pad_combo")
+                | ("settings", "waypoint_pad_combo")
+                | ("teleport", "waypoint_pad_combo")
+                | ("", "waypoint_pad_combo") => {
+                    let lv = v.trim().to_ascii_lowercase().replace([' ', '-'], "");
+                    cfg.waypoint_pad_combo = match lv.as_str() {
+                        "0" | "off" | "none" | "disabled" => 0,
+                        "1" | "rb_up" | "rb+up" | "rb+dpadup" | "r1_up" | "r1+up" => 1,
+                        "2" | "lb_down" | "lb+down" | "lb+dpaddown" | "l1_down" | "l1+down" => 2,
+                        "3" | "rb_down" | "rb+down" | "rb+dpaddown" | "r1_down" | "r1+down" => 3,
+                        _ => lv
+                            .parse::<u8>()
+                            .map(|n| n.min(3))
+                            .unwrap_or(cfg.waypoint_pad_combo),
+                    };
+                }
                 ("settings", "remember_last_menu")
                 | ("ui", "remember_last_menu")
                 | ("settings", "remember_menu_page")
@@ -3479,6 +3555,7 @@ impl MenyooConfig {
              breaks = {}\n\
              custom_font_path = {}\n\n\
              [audio]\n\
+             classic_cues = {}\n\
              enabled = {}\n\
              volume = {}\n\n\
              [hud]\n\
@@ -3584,7 +3661,9 @@ impl MenyooConfig {
              controller_glyphs = {}\n\
              pad_open_combo_enabled = {}\n\
              pad_open_combo_mask = 0x{:04X}\n\
-             pad_open_combo_trigger = 0x{:04X}\n\n\
+             pad_open_combo_trigger = 0x{:04X}\n\
+             disable_pad_shortcuts = {}\n\
+             waypoint_pad_combo = {}\n\n\
              [startup_preset]\n\
              auto_apply = {}\n\n\
              [ui]\n\
@@ -3789,6 +3868,7 @@ impl MenyooConfig {
             self.font_selection as u8,
             self.font_breaks as u8,
             sanitize_custom_font_path(&self.custom_font_path),
+            b(self.classic_cues),
             b(self.sound_enabled),
             self.sound_volume,
             b(self.display_fps),
@@ -3896,6 +3976,13 @@ impl MenyooConfig {
             b(self.pad_open_combo_enabled),
             sanitize_pad_open_combo_mask(self.pad_open_combo_mask),
             sanitize_pad_open_combo_trigger(self.pad_open_combo_mask, self.pad_open_combo_trigger),
+            b(self.disable_pad_shortcuts),
+            match self.waypoint_pad_combo.min(3) {
+                1 => "rb_up",
+                2 => "lb_down",
+                3 => "rb_down",
+                _ => "off",
+            },
             b(self.startup_preset_auto_apply),
             if self.language.trim().is_empty() { "en" } else { self.language.trim() },
             b(self.keep_weapons_on_model_change),
@@ -6836,6 +6923,69 @@ mod tests {
         assert_eq!(MenyooConfig::parse_ini("[coop]\nstory_party_size = 4p squad\n").coop_story_party_size, 4);
         assert_eq!(MenyooConfig::parse_ini("[coop]\nstory_party_size = 9\n").coop_story_party_size, 4);
         assert_eq!(MenyooConfig::parse_ini("[settings]\ncoop_story_party_size = 1\n").coop_story_party_size, 2);
+    }
+
+    #[test]
+    fn v432_f9_disable_waypoint_pad_and_disable_pad_shortcuts_config_roundtrip() {
+        // 1. Disabling F9 (detached_cam_hotkey_vk = 0) persists across format_ini -> parse_ini
+        //    and accepts all section + value aliases without falling back to VK_F9 (0x78).
+        let mut cfg = MenyooConfig::default();
+        assert_eq!(cfg.detached_cam_hotkey_vk, 0x78);
+        assert_eq!(cfg.waypoint_pad_combo, 0);
+        assert!(!cfg.disable_pad_shortcuts);
+
+        cfg.detached_cam_hotkey_vk = 0;
+        let ini = cfg.format_ini();
+        assert!(ini.contains("detached_cam_hotkey = None"));
+        let reparsed = MenyooConfig::parse_ini(&ini);
+        assert_eq!(reparsed.detached_cam_hotkey_vk, 0);
+
+        for snippet in [
+            "[freecam]\ndetached_cam_hotkey = None\n",
+            "[freecam]\ndetached_cam_hotkey = Off\n",
+            "[freecam]\ndetached_cam_hotkey = Disabled\n",
+            "[freecam]\ndetached_cam_hotkey = Unbound\n",
+            "[freecam]\ndetached_cam_hotkey = False\n",
+            "[freecam]\ndetached_cam_hotkey = 0\n",
+            "[freecam]\ndetached_cam_hotkey = 0x00\n",
+            "[controls]\nspooner_hotkey = off\n",
+            "[settings]\nf9_hotkey = disabled\n",
+            "[spooner]\ndetached_cam_hotkey_vk = 0\n",
+            "[keybinds]\ndetached_cam_hotkey = none\n",
+            "f9_hotkey = off\n",
+        ] {
+            assert_eq!(
+                MenyooConfig::parse_ini(snippet).detached_cam_hotkey_vk,
+                0,
+                "failed to disable F9 for snippet: {snippet:?}"
+            );
+        }
+        assert_eq!(parse_vk_any("Disabled"), Some(0));
+        assert_eq!(parse_vk_any("False"), Some(0));
+        assert_eq!(parse_vk_any("0x00"), Some(0));
+
+        // 2. Waypoint controller combo round-trips across all 4 presets & aliases.
+        for (preset, token) in [(0u8, "off"), (1, "rb_up"), (2, "lb_down"), (3, "rb_down")] {
+            cfg.waypoint_pad_combo = preset;
+            let s = cfg.format_ini();
+            assert!(s.contains(&format!("waypoint_pad_combo = {token}")));
+            assert_eq!(MenyooConfig::parse_ini(&s).waypoint_pad_combo, preset);
+        }
+        assert_eq!(MenyooConfig::parse_ini("[controls]\nwaypoint_pad_combo = RB + D-Pad Up\n").waypoint_pad_combo, 1);
+        assert_eq!(MenyooConfig::parse_ini("[teleport]\nwaypoint_pad_combo = LB+Down\n").waypoint_pad_combo, 2);
+        assert_eq!(MenyooConfig::parse_ini("[settings]\nwaypoint_pad_combo = R1 + Down\n").waypoint_pad_combo, 3);
+        assert_eq!(MenyooConfig::parse_ini("[controls]\nwaypoint_pad_combo = 99\n").waypoint_pad_combo, 3);
+
+        // 3. disable_pad_shortcuts + block_all_game_input_while_open round-trip cleanly.
+        cfg.disable_pad_shortcuts = true;
+        cfg.block_all_game_input_while_open = false;
+        let s2 = cfg.format_ini();
+        assert!(s2.contains("disable_pad_shortcuts = true"));
+        assert!(s2.contains("block_all_game_input_while_open = false"));
+        let p2 = MenyooConfig::parse_ini(&s2);
+        assert!(p2.disable_pad_shortcuts);
+        assert!(!p2.block_all_game_input_while_open);
+        assert!(!MenyooConfig::parse_ini("[settings]\nblock_all_game_input = false\n").block_all_game_input_while_open);
     }
 }
 

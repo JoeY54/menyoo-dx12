@@ -19,7 +19,7 @@ use super::config::MenyooConfig;
 use super::menu::SavedCoord;
 
 /// Active external / embedded RVA schema revision (`v4.3.1` GameMode Replay exit + loading/letterbox/script-cam director RVAs).
-pub const RVA_SCHEMA_VERSION: u32 = 59;
+pub const RVA_SCHEMA_VERSION: u32 = 60;
 
 /// Named vehicle entry loaded dynamically from `rvas.json` or live RAM (kept strictly outside git).
 #[derive(Clone, Debug)]
@@ -124,6 +124,13 @@ pub struct SavedCustomVehicle {
     pub extra_wheel_byte: Option<u8>,
     /// `CVehicleAudioSettingsComp` engine audio name hash (e.g. 2-stroke vs 4-stroke engine audio).
     pub saved_audio_hash: u32,
+    /// `v4.3.2` (`GH #51`): Explicit presence flags so actual captured Black `[0, 0, 0]` RGB is
+    /// NEVER conflated with an unset/cleared placeholder sentinel!
+    pub has_custom_primary_rgb: bool,
+    pub has_custom_secondary_rgb: bool,
+    /// `v4.3.2` (`GH #51`): `true` when `extras_mask` (`1..=13`) was captured live from the vehicle
+    /// so respawn explicitly applies BOTH ON and OFF states for extras `1..=13`!
+    pub extras_captured: bool,
 }
 
 /// Persistent Spooner entity entry inside `menyooStuff/Spooner/<name>.json`.
@@ -1652,6 +1659,9 @@ pub struct RvaTable {
     pub fn_get_ped_metabolism_comp: u64,
     pub fn_get_ped_stamina_comp: u64,
     pub fn_ped_replenish_stamina: u64,
+    /// Schema v60: `CPedStaminaComp` stamina delta setter (`fn(comp, amount: f32, flags)`).
+    /// Used only for the active-only Infinite Stamina depletion guard; 0 = unavailable.
+    pub fn_ped_stamina_set: u64,
     pub fn_get_ped_cores_comp: u64,
     pub fn_replenish_core_full: u64,
     pub fn_ped_replenish_special_cores: u64,
@@ -3792,6 +3802,7 @@ impl RvaTable {
             rva_hex!("get_ped_metabolism_comp").unwrap_or(0);
         t.fn_get_ped_stamina_comp = rva_hex!("get_ped_stamina_comp").unwrap_or(0);
         t.fn_ped_replenish_stamina = rva_hex!("ped_replenish_stamina").unwrap_or(0);
+        t.fn_ped_stamina_set = rva_hex!("ped_stamina_set").unwrap_or(0);
         t.fn_get_ped_cores_comp = rva_hex!("get_ped_cores_comp").unwrap_or(0);
         t.fn_replenish_core_full = rva_hex!("replenish_core_full").unwrap_or(0);
         t.fn_ped_replenish_special_cores =
@@ -6514,6 +6525,7 @@ impl RvaTable {
             self.fn_get_ped_metabolism_comp,
             self.fn_get_ped_stamina_comp,
             self.fn_ped_replenish_stamina,
+            self.fn_ped_stamina_set,
             self.fn_get_ped_cores_comp,
             self.fn_replenish_core_full,
             self.fn_ped_replenish_special_cores,
@@ -14262,8 +14274,12 @@ pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::i
         .extra_wheel_byte
         .map(|b| format!(",\n  \"extra_wheel_byte\": {b}"))
         .unwrap_or_default();
+    let v432_flags_json = format!(
+        ",\n  \"has_custom_primary_rgb\": {},\n  \"has_custom_secondary_rgb\": {},\n  \"extras_captured\": {}",
+        veh.has_custom_primary_rgb, veh.has_custom_secondary_rgb, veh.extras_captured
+    );
     let json = format!(
-        "{{\n  \"name\": \"{}\",\n  \"hash64\": \"0x{:016x}\",\n  \"model_name\": \"{}\",\n  \"primary_rgb\": [{}, {}, {}],\n  \"secondary_rgb\": [{}, {}, {}],\n  \"paint_preset_idx\": {},\n  \"paint_ids\": [{}, {}, {}, {}],\n  \"mod_kit\": {},\n  \"mod_items\": {},\n  \"mod_bits_mask\": \"0x{:016x}\",\n  \"dirt_level\": {:.3},\n  \"invincible\": {},\n  \"bulletproof_tires\": {},\n  \"drift_mode\": {},\n  \"power_mult\": {:.2},\n  \"plate_text\": \"{}\",\n  \"window_tint\": {},\n  \"neon_enabled\": {},\n  \"neon_rgb\": [{}, {}, {}],\n  \"neon_channels\": {},\n  \"extras_mask\": \"0x{:08x}\",\n  \"gloss\": {:.2},\n  \"livery\": {},\n  \"fuel_rate\": {:.2},\n  \"driving_style\": {},\n  \"grip_mult\": {:.2},\n  \"disable_clone_key\": {},\n  \"disable_tracker\": {},\n  \"preset_hash\": \"0x{:08x}\",\n  \"saved_audio_hash\": \"0x{:08x}\"{}{}{}\n}}\n",
+        "{{\n  \"name\": \"{}\",\n  \"hash64\": \"0x{:016x}\",\n  \"model_name\": \"{}\",\n  \"primary_rgb\": [{}, {}, {}],\n  \"secondary_rgb\": [{}, {}, {}],\n  \"paint_preset_idx\": {},\n  \"paint_ids\": [{}, {}, {}, {}],\n  \"mod_kit\": {},\n  \"mod_items\": {},\n  \"mod_bits_mask\": \"0x{:016x}\",\n  \"dirt_level\": {:.3},\n  \"invincible\": {},\n  \"bulletproof_tires\": {},\n  \"drift_mode\": {},\n  \"power_mult\": {:.2},\n  \"plate_text\": \"{}\",\n  \"window_tint\": {},\n  \"neon_enabled\": {},\n  \"neon_rgb\": [{}, {}, {}],\n  \"neon_channels\": {},\n  \"extras_mask\": \"0x{:08x}\",\n  \"gloss\": {:.2},\n  \"livery\": {},\n  \"fuel_rate\": {:.2},\n  \"driving_style\": {},\n  \"grip_mult\": {:.2},\n  \"disable_clone_key\": {},\n  \"disable_tracker\": {},\n  \"preset_hash\": \"0x{:08x}\",\n  \"saved_audio_hash\": \"0x{:08x}\"{}{}{}{}\n}}\n",
         stem,
         veh.hash64,
         model_esc,
@@ -14306,6 +14322,7 @@ pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::i
         extra_trim_json,
         color_combo_json,
         extra_wheel_json,
+        v432_flags_json,
     );
     std::fs::write(dir.join(format!("{stem}.json")), json)
 }
@@ -14415,6 +14432,9 @@ pub fn load_custom_vehicle(stuff_dir: &Path, name: &str) -> Option<SavedCustomVe
         color_combo_idx: parse_json_hex(&text, "color_combo_idx").map(|v| v as u8),
         extra_wheel_byte: parse_json_hex(&text, "extra_wheel_byte").map(|v| v as u8),
         saved_audio_hash: parse_json_hex(&text, "saved_audio_hash").unwrap_or(0) as u32,
+        has_custom_primary_rgb: parse_json_bool(&text, "has_custom_primary_rgb").unwrap_or(false),
+        has_custom_secondary_rgb: parse_json_bool(&text, "has_custom_secondary_rgb").unwrap_or(false),
+        extras_captured: parse_json_bool(&text, "extras_captured").unwrap_or(false),
     })
 }
 
@@ -15270,6 +15290,9 @@ mod tests {
             color_combo_idx: Some(3),
             extra_wheel_byte: Some(12),
             saved_audio_hash: 0x5544_3322,
+            has_custom_primary_rgb: false,
+            has_custom_secondary_rgb: false,
+            extras_captured: false,
         };
         save_custom_vehicle(&dir, &veh).expect("save custom vehicle");
         assert_eq!(list_saved_vehicles(&dir), vec!["Neon Coupe Build"]);
@@ -18496,9 +18519,9 @@ mod tests {
     #[test]
     fn v431_schema_v58_loading_letterbox_script_dir_and_example_zero_test() {
         assert!(RVA_SCHEMA_VERSION >= 58);
-        assert_eq!(RVA_SCHEMA_VERSION, 59);
+        assert_eq!(RVA_SCHEMA_VERSION, 60);
         let json = r#"{
-            "schema_version": 59,
+            "schema_version": 60,
             "globals": {
                 "g_loading_screen_ctx": "0x07453ed0",
                 "g_loading_screen_active": "0x07453ed4",
@@ -18513,7 +18536,8 @@ mod tests {
                 "cam_script_dir_stop_now": "0x018edfa0",
                 "cam_script_dir_destroy_all": "0x01b9a270",
                 "mark_game_mode_for_exit": "0x05b78330",
-                "launch_game_mode": "0x03c2b030"
+                "launch_game_mode": "0x03c2b030",
+                "ped_stamina_set": "0x01971180"
             }
         }"#;
         let t = RvaTable::load_from_json_str(json);
@@ -18529,14 +18553,15 @@ mod tests {
         assert_eq!(t.g_game_mode_mgr, 0x0aae_3b70);
         assert_eq!(t.fn_mark_game_mode_for_exit, 0x05b7_8330);
         assert_eq!(t.fn_launch_game_mode, 0x03c2_b030);
+        assert_eq!(t.fn_ped_stamina_set, 0x0197_1180);
 
-        // Verify `config/rvas.example.json` has schema 59 and ZERO non-zero hex RVA values.
+        // Verify `config/rvas.example.json` has schema 60 and ZERO non-zero hex RVA values.
         let example_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("config")
             .join("rvas.example.json");
         let example_txt = std::fs::read_to_string(&example_path)
             .expect("config/rvas.example.json must be readable");
-        assert!(example_txt.contains("\"schema_version\": 59"));
+        assert!(example_txt.contains("\"schema_version\": 60"));
         let ex_tbl = RvaTable::load_from_json_str(&example_txt);
         assert_eq!(ex_tbl.g_loading_screen_ctx, 0);
         assert_eq!(ex_tbl.g_loading_screen_active, 0);
@@ -18550,10 +18575,42 @@ mod tests {
         assert_eq!(ex_tbl.g_game_mode_mgr, 0);
         assert_eq!(ex_tbl.fn_mark_game_mode_for_exit, 0);
         assert_eq!(ex_tbl.fn_launch_game_mode, 0);
+        assert_eq!(ex_tbl.fn_ped_stamina_set, 0);
         let nonzero_example_entries = ex_tbl.raw_rvas.values().filter(|&&v| v != 0).count();
         assert_eq!(
             nonzero_example_entries, 0,
             "config/rvas.example.json must keep all RVA entries zeroed"
         );
+    }
+
+    #[test]
+    fn v432_saved_vehicle_black_rgb_and_extras_roundtrip() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("scratch")
+            .join(format!("test_v432_saved_veh_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create D: scratch test dir");
+        let mut v = SavedCustomVehicle::default();
+        v.name = "MidnightBlack".to_owned();
+        v.hash64 = 0x1122_3344_5566_7788;
+        v.primary_rgb = [0, 0, 0];
+        v.secondary_rgb = [0, 0, 0];
+        v.has_custom_primary_rgb = true;
+        v.has_custom_secondary_rgb = true;
+        v.extras_mask = 0x0014;
+        v.extras_captured = true;
+        v.plate_text = "NIGHT01".to_owned();
+        save_custom_vehicle(&dir, &v).expect("save custom vehicle");
+        let loaded = load_custom_vehicle(&dir, "MidnightBlack")
+            .expect("load custom vehicle");
+        assert_eq!(loaded.primary_rgb, [0, 0, 0]);
+        assert_eq!(loaded.secondary_rgb, [0, 0, 0]);
+        assert!(loaded.has_custom_primary_rgb);
+        assert!(loaded.has_custom_secondary_rgb);
+        assert_eq!(loaded.extras_mask, 0x0014);
+        assert!(loaded.extras_captured);
+        assert_eq!(loaded.plate_text, "NIGHT01");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -56,6 +56,12 @@ impl MenyooState {
                         "Unlocks built-in First-Person camera with real player body, legs & gun view!",
                         true,
                     ));
+                    items.push(MenuItem::option(
+                        "Force Third Person / Reset View Mode",
+                        Action::ForceThirdPersonResetView,
+                        "Exits stuck First-Person or Free Cam and forces normal 3rd-person view!",
+                        true,
+                    ));
                     items.push(MenuItem::toggle(
                         "Photo Mode",
                         self.detached_cam_mode && self.freeze_world_photo,
@@ -259,6 +265,12 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::option("Reset First-Person Settings", Action::ResetFirstPersonSettings, "Restore default FP FOV (82 deg), Eye Height (+0.66m) & Driver Seat POV", true));
+                items.push(MenuItem::option(
+                    "Force Third Person / Reset View Mode",
+                    Action::ForceThirdPersonResetView,
+                    "Exits stuck First-Person or Free Cam and forces normal 3rd-person view!",
+                    true,
+                ));
                 items.push(MenuItem::sep("---Vehicle Braking & Accel Camera Shift---"));
                 items.push(MenuItem::toggle(
                     "Vehicle Braking / Accel Camera Shift",
@@ -516,6 +528,19 @@ impl MenyooState {
                     "Global toggle hotkey for Cinematic Free Cam (default F9; Enter = press key).",
                     true,
                 ));
+                items.push(
+                    MenuItem::option(
+                        "Disable Free Cam / Spooner Hotkey",
+                        Action::DisableDetachedCamHotkey,
+                        "1-click unbind & save so F9 passes straight to the game or other tools.",
+                        true,
+                    )
+                    .with_tag(if self.cfg.detached_cam_hotkey_vk == 0 {
+                        "Disabled".to_owned()
+                    } else {
+                        vk_name(self.cfg.detached_cam_hotkey_vk)
+                    }),
+                );
                 let f9_mode_lbl = if self.cfg.f9_mode == 1 {
                     "Cinematic Free Cam"
                 } else {

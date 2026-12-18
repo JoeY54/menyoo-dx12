@@ -205,6 +205,19 @@ pub struct CharacterPreset {
     pub notes: String,
 }
 
+fn default_allow_trainer_menu() -> String {
+    "everyone".to_owned()
+}
+
+/// Normalizes a trainer menu access policy string to `"everyone"`, `"admins"`, or `"off"`.
+pub fn normalize_trainer_menu_policy(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "admins" | "admin" | "admins_only" | "admin_only" => "admins",
+        "off" | "none" | "false" | "disabled" => "off",
+        _ => "everyone",
+    }
+}
+
 /// Persisted Dedicated Server `server.toml` form configuration in the `Host` tab.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -219,6 +232,8 @@ pub struct HostServerConfig {
     pub register_master_list: bool,
     pub friendly_fire: bool,
     pub fair_play_no_godmode: bool,
+    #[serde(default = "default_allow_trainer_menu")]
+    pub allow_trainer_menu: String,
     pub admins: String,
     pub master_relays: Vec<String>,
     pub db_path: String,
@@ -242,6 +257,7 @@ impl Default for HostServerConfig {
             register_master_list: true,
             friendly_fire: false,
             fair_play_no_godmode: false,
+            allow_trainer_menu: default_allow_trainer_menu(),
             admins: String::new(),
             master_relays: vec![
                 OFFICIAL_US_WEST_RELAY.to_owned(),
@@ -421,7 +437,24 @@ pub fn sanitize_display_name(raw: &str) -> String {
         .collect()
 }
 
+/// Validates a persistent 32-character hexadecimal Player UID (rejecting empty, short,
+/// non-hex, or all-zero values) and returns its canonical lowercase 32-char hex form.
+pub fn sanitize_hex_uid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.len() != 32 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    Some(lower)
+}
+
 pub fn ensure_valid_uid(raw: &str) -> String {
+    if let Some(valid) = sanitize_hex_uid(raw) {
+        return valid;
+    }
     let clean: String = raw
         .trim()
         .chars()
@@ -429,7 +462,7 @@ pub fn ensure_valid_uid(raw: &str) -> String {
         .take(32)
         .collect::<String>()
         .to_ascii_lowercase();
-    if clean.len() == 32 {
+    if clean.len() == 32 && !clean.bytes().all(|b| b == b'0') {
         clean
     } else {
         generate_player_uid()

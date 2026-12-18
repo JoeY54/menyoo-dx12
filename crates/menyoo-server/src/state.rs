@@ -53,6 +53,10 @@ pub struct LivePlayer {
     pub cached_ped_bag: Option<Vec<u8>>,
     pub cached_veh_bag: Option<Vec<u8>>,
     pub cached_meta_bag: Option<Vec<u8>>,
+    /// `v4.3.2`: Last weather index & clock observed from this player's `PKT_STATE` (used to detect
+    /// deliberate live weather/clock changes made by authenticated Admins in-game).
+    pub last_observed_weather: Option<i32>,
+    pub last_observed_clock: Option<(u8, u8)>,
 }
 
 impl LivePlayer {
@@ -93,6 +97,8 @@ impl LivePlayer {
             cached_ped_bag: None,
             cached_veh_bag: None,
             cached_meta_bag: None,
+            last_observed_weather: None,
+            last_observed_clock: None,
         }
     }
 
@@ -125,12 +131,15 @@ impl LivePlayer {
     }
 }
 
-/// Authoritative server-wide weather & clock override (`-1` = leave client unchanged).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Authoritative server-wide weather, clock & environment override (`-1` = leave client unchanged).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ServerWorldState {
     pub weather_idx: i16,
     pub hour: i8,
     pub minute: i8,
+    pub snow_active: bool,
+    pub clock_paused: bool,
+    pub rain_level: f32,
 }
 
 impl Default for ServerWorldState {
@@ -139,7 +148,74 @@ impl Default for ServerWorldState {
             weather_idx: -1,
             hour: -1,
             minute: -1,
+            snow_active: false,
+            clock_paused: false,
+            rain_level: 0.0,
         }
+    }
+}
+
+impl ServerWorldState {
+    /// Initializes authoritative world state from `ServerConfig` (`default_weather`, `default_hour`,
+    /// `default_minute`, `clock_paused`).
+    pub fn from_config(cfg: &ServerConfig) -> Self {
+        let weather_idx = if cfg.default_weather.trim().is_empty() {
+            -1
+        } else {
+            weather_name_to_idx(&cfg.default_weather).unwrap_or(-1)
+        };
+        let hour = cfg.default_hour.clamp(-1, 23);
+        let minute = if hour >= 0 {
+            if cfg.default_minute >= 0 {
+                cfg.default_minute.clamp(0, 59)
+            } else {
+                0
+            }
+        } else {
+            cfg.default_minute.clamp(-1, 59)
+        };
+        Self {
+            weather_idx,
+            hour,
+            minute,
+            snow_active: matches!(weather_idx, 10..=13),
+            clock_paused: cfg.clock_paused,
+            rain_level: match weather_idx {
+                6 => 0.65,
+                7 => 0.95,
+                _ => 0.0,
+            },
+        }
+    }
+
+    /// Returns `true` if any authoritative weather, clock, snow, pause, or rain override is active.
+    #[inline]
+    pub fn is_configured(&self) -> bool {
+        self.weather_idx >= 0
+            || self.hour >= 0
+            || self.minute >= 0
+            || self.snow_active
+            || self.clock_paused
+            || self.rain_level > 0.0
+    }
+
+    /// Returns `true` when extended environment flags (`snow_active`, `clock_paused`, `rain_level`)
+    /// require a companion `StorySyncMsg::WorldEnvSync` frame alongside `ServerWorldState`.
+    #[inline]
+    pub fn has_extended_env(&self) -> bool {
+        self.snow_active || self.clock_paused || self.rain_level > 0.0
+    }
+
+    /// Advances `(hour, minute)` by `delta_minutes` modulo 24h when a clock is active and unpaused.
+    pub fn advance_minutes(&mut self, delta_minutes: u32) {
+        if delta_minutes == 0 || self.hour < 0 || self.clock_paused {
+            return;
+        }
+        let cur_h = u32::from(self.hour.clamp(0, 23) as u8);
+        let cur_m = u32::from(self.minute.max(0).min(59) as u8);
+        let total = (cur_h * 60 + cur_m + delta_minutes) % (24 * 60);
+        self.hour = (total / 60) as i8;
+        self.minute = (total % 60) as i8;
     }
 }
 
@@ -217,7 +293,7 @@ impl ServerShared {
             password_protected: !cfg.password.trim().is_empty(),
             version: SERVER_VERSION.to_owned(),
             players: HashMap::new(),
-            world: ServerWorldState::default(),
+            world: ServerWorldState::from_config(cfg),
             db,
             actions: Vec::new(),
             logs: Vec::new(),
@@ -320,6 +396,29 @@ pub fn weather_name_to_idx(name: &str) -> Option<i16> {
         "xmas" => Some(13),
         "halloween" => Some(14),
         _ => None,
+    }
+}
+
+/// Maps a canonical weather index (`0..=14`) back to a human-readable label.
+pub fn weather_idx_to_name(idx: i16) -> &'static str {
+    match idx {
+        0 => "extrasunny",
+        1 => "clear",
+        2 => "clouds",
+        3 => "smog",
+        4 => "foggy",
+        5 => "overcast",
+        6 => "rain",
+        7 => "thunder",
+        8 => "clearing",
+        9 => "neutral",
+        10 => "snow",
+        11 => "blizzard",
+        12 => "snowlight",
+        13 => "xmas",
+        14 => "halloween",
+        _ if idx < 0 => "auto",
+        _ => "custom",
     }
 }
 

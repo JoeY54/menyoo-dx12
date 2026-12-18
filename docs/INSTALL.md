@@ -2,7 +2,7 @@
 
 ## 1. Quick Install (Recommended)
 
-1. Download **`Menyoo-DX12-v4.3.1-Windows-x64.zip`** from [Releases](https://github.com/joeplenty/menyoo-dx12/releases/latest) (NOT GitHub's "Code -> Download ZIP" — no Rust or `Cargo.toml` needed) and extract it.
+1. Download **`Menyoo-DX12-v4.3.2-Windows-x64.zip`** from [Releases](https://github.com/joeplenty/menyoo-dx12/releases/latest) (NOT GitHub's "Code -> Download ZIP" — no Rust or `Cargo.toml` needed) and extract it.
 2. Double-click **`Install-Menyoo.cmd`** and pick your install mode:
    - **`[1]` Menyoo DX12 Trainer** — Clean solo mod menu (zero Co-Op UI or networking).
    - **`[2]` Menyoo Online Co-Op** — Pure 1:1 Shared World Co-Op (zero trainer cheats).
@@ -15,7 +15,7 @@ If you prefer manual drag-and-drop extraction over an existing install, Release 
 
 To update to a newer release anytime, double-click **`Update-Menyoo.cmd`** (in either the extracted Release folder or directly inside your DirectX 12 runner folder beside `Uninstall-Menyoo.cmd`) or choose **`[U] Check & Update`** inside `Install-Menyoo.cmd`. It fetches the official GitHub Release over TLS 1.2, verifies `dxgi.dll` and `menyooStuff\languages\en-US.json`, replaces locked/in-use `dxgi.dll` files cleanly via automatic NTFS hot-swap (even if a GUI launcher is still open — just restart your launcher/game afterward), preserves your selected install mode (`menyooStuff\install_mode.txt`), and updates in place while preserving 100% of your `menyooConfig.ini`, saved vehicles, outfits, weapon loadouts, spooner maps, plugins, scripts, custom language edits, and chained DLLs. You can switch modes anytime by re-running `Install-Menyoo.cmd` and picking `[1]`, `[2]`, or `[3]`.
 
-To uninstall, run **`Uninstall-Menyoo.cmd`** (or `scripts\install.ps1 -Uninstall`). Before removing `menyooStuff\`, it automatically backs up any user data (`Vehicles\`, `Outfits\`, `Loadouts\`, `Spooner\`, `Maps\`, custom `.ms` scripts, custom `Headers\` banners, `menyooConfig.ini`, `Favourites.ini`, `teleports.json`, `saved_outfits.json`, `keybinds.ini`, `startup_preset.ini`) to a timestamped **`Menyoo-Backup-YYYYMMDD-HHMMSS\`** folder beside your runner (skipping backup if no user data exists, and keeping `menyooStuff\` intact if backup fails). It removes any marker-verified Menyoo DLL copy (`dxgi.dll`, `version.dll`, `dxgi_chain.dll`, `dinput8.dll`, `winmm.dll`, `mods\*.dll`, `mods\*.asi`, `plugins\dxgi.dll` — leaving third-party mods untouched), scans parent/sibling runner folders for any other surviving Menyoo DLL copies so nothing is left behind to recreate `menyooStuff\`, removes `Update-Menyoo.cmd`, `menyooStuff\`, and the optional **`Menyoo DX12 Co-Op UDP`** Windows Defender Firewall rule (when elevated), and restores any chained DLLs or launcher backups without touching game files or saves.
+To uninstall, run **`Uninstall-Menyoo.cmd`** (or `scripts\install.ps1 -Uninstall`). Before removing `menyooStuff\`, it automatically backs up any user data (`Vehicles\`, `Outfits\`, `Loadouts\`, `Spooner\`, `Maps\`, custom `.ms` scripts, custom `Headers\` banners, `menyooConfig.ini`, `Favourites.ini`, `teleports.json`, `saved_outfits.json`, `keybinds.ini`, `startup_preset.ini`) to a timestamped **`Menyoo-Backup-YYYYMMDD-HHMMSS\`** folder beside your runner (skipping backup if no user data exists, and keeping `menyooStuff\` intact if backup fails). It removes any marker-verified Menyoo DLL copy (`dxgi.dll`, `version.dll`, `dxgi_chain.dll`, `dinput8.dll`, `winmm.dll`, `mods\*.dll`, `mods\*.asi`, `plugins\*.dll`, `plugins\*.asi` — leaving third-party mods untouched), scans parent/sibling runner and `engines\*\bin\` folders for any other surviving Menyoo DLL copies so nothing is left behind to recreate `menyooStuff\`, removes `Update-Menyoo.cmd`, `menyooStuff\`, and the optional **`Menyoo DX12 Co-Op UDP`** Windows Defender Firewall rule (when elevated), and restores any chained DLLs or launcher backups without touching game files or saves. **Note for `mods\` / ASI loader users:** ASI loaders automatically load *every* `.dll` / `.asi` inside `mods\` regardless of filename, so simply renaming `MenyooDX12.dll` inside `mods\` will still load it — delete it or move it completely out of `mods\` (or set `MENYOO_DX12=0` to disable temporarily).
 
 ## 2. Multi-Launcher Compatibility
 
@@ -88,7 +88,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -LaunchPreview
     ├── keybinds.example.ini # Optional macro-pad / F1-F24 custom keybinds template (rename to keybinds.ini)
     ├── names.json         # Catalog names (also embedded inside Trainer/Both dxgi.dll)
     ├── rvas.json          # Optional local override (not needed for normal play)
-    ├── languages/         # 9 language packs (de-DE, en-US, es-ES, fr-FR, it-IT, pt-BR, ru-RU, tr-TR, zh-CN)
+    ├── languages/         # 10 language packs (de-DE, en-US, es-ES, fr-FR, it-IT, pt-BR, ru-RU, tr-TR, zh-CN, zh-TW)
     ├── scripts/           # .ms macro scripts
     ├── plugins/           # Native 64-bit .dll plugins (optional menyoo_chaos_pack.dll if opted in)
     ├── Previews/          # Optional custom preview PNGs

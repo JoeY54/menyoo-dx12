@@ -1,6 +1,7 @@
 //! Pure `server.toml` generation, direct-connect parsing, safe Online-Only DLL staging,
 //! `menyooStuff/auto_join.json` serialization, and universal DirectX 12 runner launching.
 
+use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -41,6 +42,7 @@ use menyoo_mp_proto::RoomCode;
 
 use crate::model::{
     AutoJoinPayload, DllInstallMode, HostServerConfig, LauncherProfile, ServerEntry,
+    ensure_valid_uid, normalize_trainer_menu_policy, sanitize_hex_uid,
 };
 
 /// Result of parsing the `Direct Connect` input box (`IP:Port` or 6-char room code).
@@ -207,6 +209,10 @@ pub fn generate_server_toml(cfg: &HostServerConfig) -> String {
     out.push_str(&format!(
         "fair_play_no_godmode = {}\n",
         cfg.fair_play_no_godmode
+    ));
+    out.push_str(&format!(
+        "allow_trainer_menu = {}\n",
+        toml_escape(normalize_trainer_menu_policy(&cfg.allow_trainer_menu))
     ));
     out.push_str(&format!("admins = [{}]\n", admins.join(", ")));
     out.push_str(&format!("master_relays = [{}]\n", relays.join(", ")));
@@ -512,6 +518,7 @@ pub fn stage_join_files(
     let json = serde_json::to_string_pretty(payload)?;
     write_file_atomic(&auto_join_path, &json)
         .with_context(|| format!("Failed to write {}", auto_join_path.display()))?;
+    let _ = write_trainer_config_uid(&stuff_dir.join("menyooConfig.ini"), &payload.player_uid);
 
     Ok(StagedJoinSummary {
         auto_join_path,
@@ -583,6 +590,7 @@ pub fn stage_join_running_game(
     let json = serde_json::to_string_pretty(&payload)?;
     write_file_atomic(&auto_join_path, &json)
         .with_context(|| format!("Failed to write {}", auto_join_path.display()))?;
+    let _ = write_trainer_config_uid(&stuff_dir.join("menyooConfig.ini"), &payload.player_uid);
 
     let dll_note = if let Some(ref active_dll) = existing_dll {
         let dll_name = active_dll
@@ -634,6 +642,710 @@ pub fn launch_join_server(
     cmd.spawn()
         .with_context(|| format!("Failed to launch {}", runner_exe.display()))?;
     Ok(summary)
+}
+
+/// Resolves the active `menyooStuff` directory for `runner_exe`, honoring `mods\menyooStuff`
+/// coexistence when `runner_exe` sits in a desktop launcher root with a `mods\` folder.
+pub fn resolve_trainer_stuff_dir(runner_exe: &Path) -> Option<PathBuf> {
+    let trimmed = runner_exe.to_string_lossy();
+    if trimmed.trim().is_empty() {
+        return None;
+    }
+    let runner_dir = if runner_exe.is_dir() {
+        runner_exe
+    } else {
+        runner_exe.parent().filter(|p| !p.as_os_str().is_empty())?
+    };
+    let mods_dir = runner_dir.join("mods");
+    let use_mods_coex = is_desktop_launcher_root(runner_dir, runner_exe)
+        && (mods_dir.is_dir()
+            || mods_dir.join("MenyooDX12.dll").is_file()
+            || mods_dir.join("menyooStuff").is_dir());
+    if use_mods_coex {
+        Some(mods_dir.join("menyooStuff"))
+    } else {
+        Some(runner_dir.join("menyooStuff"))
+    }
+}
+
+/// Resolves the target trainer `menyooConfig.ini` path for `runner_exe`.
+pub fn resolve_trainer_config_ini_path(runner_exe: &Path) -> Option<PathBuf> {
+    resolve_trainer_stuff_dir(runner_exe).map(|dir| dir.join("menyooConfig.ini"))
+}
+
+/// Reads an existing persistent 32-char hexadecimal Player UID from a trainer `menyooConfig.ini`.
+/// Prefers `[coop] player_uid = ...` and falls back to `coop_player_uid = ...` in any section.
+pub fn read_trainer_config_uid(ini_path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(ini_path).ok()?;
+    let mut section = String::new();
+    let mut primary_coop_uid: Option<String> = None;
+    let mut fallback_uid: Option<String> = None;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val_clean = v.split([';', '#']).next().unwrap_or(v).trim();
+        if section == "coop" && (key == "player_uid" || key == "coop_player_uid") {
+            if let Some(uid) = sanitize_hex_uid(val_clean) {
+                primary_coop_uid = Some(uid);
+            }
+        } else if key == "coop_player_uid"
+            && fallback_uid.is_none()
+            && let Some(uid) = sanitize_hex_uid(val_clean)
+        {
+            fallback_uid = Some(uid);
+        }
+    }
+    primary_coop_uid.or(fallback_uid)
+}
+
+/// Atomically writes or updates `[coop] player_uid = <32-hex>` inside `menyooConfig.ini`
+/// while preserving every other section, key, and comment untouched.
+pub fn write_trainer_config_uid(ini_path: &Path, uid: &str) -> anyhow::Result<()> {
+    let Some(clean_uid) = sanitize_hex_uid(uid) else {
+        bail!("Invalid persistent Player UID (expected 32 lowercase hex characters).");
+    };
+    if let Some(parent) = ini_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+    }
+
+    let rendered = if ini_path.is_file() {
+        let existing = std::fs::read_to_string(ini_path)
+            .with_context(|| format!("Failed to read {}", ini_path.display()))?;
+        let eol = if existing.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let mut lines: Vec<String> = existing
+            .lines()
+            .map(|l| l.trim_end_matches('\r').to_owned())
+            .collect();
+
+        let mut section = String::new();
+        let mut coop_header_idx: Option<usize> = None;
+        let mut coop_end_idx: Option<usize> = None;
+        let mut updated_coop_key = false;
+
+        for (idx, raw_line) in lines.iter_mut().enumerate() {
+            let trimmed = raw_line.trim_start_matches('\u{feff}').trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                if section == "coop" && coop_end_idx.is_none() {
+                    coop_end_idx = Some(idx);
+                }
+                section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+                if section == "coop" && coop_header_idx.is_none() {
+                    coop_header_idx = Some(idx);
+                }
+                continue;
+            }
+            if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, _)) = trimmed.split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                if section == "coop" && key == "player_uid" {
+                    *raw_line = format!("player_uid = {clean_uid}");
+                    updated_coop_key = true;
+                } else if key == "coop_player_uid" {
+                    *raw_line = format!("coop_player_uid = {clean_uid}");
+                }
+            }
+        }
+
+        if !updated_coop_key {
+            if let Some(h_idx) = coop_header_idx {
+                let insert_at = coop_end_idx.unwrap_or(lines.len()).max(h_idx + 1);
+                lines.insert(insert_at, format!("player_uid = {clean_uid}"));
+            } else {
+                if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push("[coop]".to_owned());
+                lines.push(format!("player_uid = {clean_uid}"));
+            }
+        }
+        let mut out = lines.join(eol);
+        out.push_str(eol);
+        out
+    } else {
+        format!("[coop]\nplayer_uid = {clean_uid}\n")
+    };
+
+    write_file_atomic(ini_path, &rendered)
+        .with_context(|| format!("Failed to update {}", ini_path.display()))
+}
+
+/// Result of unifying the standalone launcher's `player_uid` with the trainer's `menyooConfig.ini`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UidSyncOutcome {
+    /// Imported an existing Player UID from `menyooStuff/menyooConfig.ini` into the launcher profile.
+    ImportedFromTrainer,
+    /// Wrote the launcher profile's Player UID into `menyooStuff/menyooConfig.ini`.
+    ExportedToTrainer,
+    /// Both the launcher profile and `menyooStuff/menyooConfig.ini` already shared the exact same UID.
+    AlreadySynced,
+}
+
+/// Keeps the standalone launcher (`menyoo_online_profile.json`) and the in-game trainer
+/// (`menyooStuff/menyooConfig.ini`) locked to ONE persistent Player UID.
+///
+/// When `prefer_trainer_ini == true` (on startup or when picking a runner folder), an existing
+/// trainer UID in `menyooConfig.ini` is adopted into `profile.player_uid` so players never lose
+/// dedicated-server admin permissions or SQLite accounts. Otherwise (`Save Profile` / `Regenerate`),
+/// `profile.player_uid` is exported into `menyooConfig.ini`.
+pub fn sync_unified_player_uid(
+    profile: &mut LauncherProfile,
+    prefer_trainer_ini: bool,
+) -> anyhow::Result<Option<(UidSyncOutcome, PathBuf)>> {
+    let exe_trimmed = profile.runner_exe_path.trim();
+    if exe_trimmed.is_empty() {
+        return Ok(None);
+    }
+    let runner_exe = PathBuf::from(exe_trimmed);
+    let Some(runner_dir) = runner_exe.parent().filter(|p| p.is_dir()) else {
+        return Ok(None);
+    };
+    // Avoid creating `menyooStuff` inside a bare desktop launcher root without `mods\`.
+    let launcher_root = is_desktop_launcher_root(runner_dir, &runner_exe);
+    if launcher_root
+        && !runner_dir.join("mods").is_dir()
+        && !runner_dir.join("mods").join("menyooStuff").is_dir()
+    {
+        return Ok(None);
+    }
+    let Some(ini_path) = resolve_trainer_config_ini_path(&runner_exe) else {
+        return Ok(None);
+    };
+    profile.player_uid = ensure_valid_uid(&profile.player_uid);
+    let existing = read_trainer_config_uid(&ini_path);
+    if prefer_trainer_ini {
+        if let Some(trainer_uid) = existing {
+            if trainer_uid == profile.player_uid {
+                return Ok(Some((UidSyncOutcome::AlreadySynced, ini_path)));
+            }
+            profile.player_uid = trainer_uid;
+            return Ok(Some((UidSyncOutcome::ImportedFromTrainer, ini_path)));
+        }
+        write_trainer_config_uid(&ini_path, &profile.player_uid)?;
+        return Ok(Some((UidSyncOutcome::ExportedToTrainer, ini_path)));
+    }
+    if existing.as_deref() == Some(profile.player_uid.as_str()) {
+        return Ok(Some((UidSyncOutcome::AlreadySynced, ini_path)));
+    }
+    write_trainer_config_uid(&ini_path, &profile.player_uid)?;
+    Ok(Some((UidSyncOutcome::ExportedToTrainer, ini_path)))
+}
+
+/// Candidate DirectX 12 runner executable discovered by the automated folder scanner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedRunnerCandidate {
+    pub exe_path: PathBuf,
+    pub dir_path: PathBuf,
+    pub label: String,
+    pub is_mods_coex: bool,
+    pub has_agility_sdk: bool,
+    pub has_menyoo_installed: bool,
+    pub has_trainer_uid: bool,
+    pub score: i32,
+}
+
+fn is_non_runner_exe_name(name_low: &str) -> bool {
+    if !name_low.ends_with(".exe") {
+        return true;
+    }
+    const BLOCKED_SUBSTRS: &[&str] = &[
+        "launcher",
+        "installer",
+        "updater",
+        "unins",
+        "setup",
+        "crash",
+        "report",
+        "helper",
+        "menyoo-online",
+        "menyoo-server",
+        "menyoo-relay",
+        "dxsetup",
+        "vcredist",
+        "vc_redist",
+        "dotnet",
+        "webview",
+        "msedge",
+        "python",
+        "cargo",
+        "rustc",
+        "git",
+        "7z",
+        "7za",
+        "curl",
+        "tar",
+        "conhost",
+        "cmd.exe",
+        "powershell",
+    ];
+    BLOCKED_SUBSTRS.iter().any(|pat| name_low.contains(pat))
+}
+
+fn is_skipped_scan_dir_name(name_low: &str) -> bool {
+    matches!(
+        name_low,
+        "windows"
+            | "$recycle.bin"
+            | "system volume information"
+            | ".git"
+            | ".svn"
+            | "node_modules"
+            | "target"
+            | "temp"
+            | "tmp"
+            | "cache"
+            | "caches"
+            | "shaders"
+            | "shader_cache"
+            | "shadercache"
+            | "crashdumps"
+            | "_internal"
+            | "resources"
+            | "assets"
+            | "data"
+            | "locales"
+            | "logs"
+            | "screenshots"
+            | "microsoft"
+            | "packages"
+            | "google"
+            | "mozilla"
+            | "nvidia"
+            | "amd"
+            | "intel"
+            | "steam"
+            | "discord"
+            | "spotify"
+            | "vscode"
+            | "jetbrains"
+            | "pip"
+            | "npm"
+            | "cargo"
+            | "rustup"
+    )
+}
+
+fn pick_best_exe_in_engine_dir(dir: &Path) -> Option<PathBuf> {
+    let dir_name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let parent_name = dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut exes: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            p.is_file() && !is_non_runner_exe_name(&name) && !is_console_pe_binary(p)
+        })
+        .collect();
+    if exes.is_empty() {
+        return None;
+    }
+    exes.sort_by(|a, b| {
+        let rank = |p: &Path| -> i32 {
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let mut r = 0;
+            if !dir_name.is_empty() && stem == dir_name {
+                r += 20;
+            }
+            if !parent_name.is_empty() && stem == parent_name {
+                r += 15;
+            }
+            if stem.contains("cli") || stem.contains("tool") || stem.contains("bench") {
+                r -= 10;
+            }
+            r
+        };
+        rank(b).cmp(&rank(a)).then_with(|| a.cmp(b))
+    });
+    exes.into_iter().next()
+}
+
+fn pick_launcher_exe_in_mods_root(dir: &Path) -> Option<PathBuf> {
+    let mut exes: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            p.is_file()
+                && name.ends_with(".exe")
+                && !name.starts_with("unins")
+                && !name.contains("updater")
+                && !name.contains("installer")
+                && !name.contains("menyoo-")
+                && !name.contains("crash")
+                && !is_console_pe_binary(p)
+        })
+        .collect();
+    exes.sort();
+    exes.into_iter().next()
+}
+
+fn dir_looks_like_launcher_root(dir: &Path) -> bool {
+    if dir.join("engines").is_dir()
+        || dir.join("_internal").is_dir()
+        || dir.join("WebView2Loader.dll").is_file()
+        || dir.join("_internal").join("WebView2Loader.dll").is_file()
+        || dir.join("resources").join("app.asar").is_file()
+        || dir.join("chrome_100_percent.pak").is_file()
+    {
+        return !(dir.join("D3D12Core.dll").is_file()
+            || dir.join("D3D12").join("D3D12Core.dll").is_file());
+    }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.filter_map(|e| e.ok()) {
+            let p = ent.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                && is_desktop_launcher_root(dir, &p)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn evaluate_engine_candidate(
+    exe_path: PathBuf,
+    is_mods_coex: bool,
+    from_engine_tree: bool,
+) -> Option<DetectedRunnerCandidate> {
+    if !exe_path.is_file() || is_console_pe_binary(&exe_path) {
+        return None;
+    }
+    let dir_path = exe_path.parent()?.to_path_buf();
+    if !is_mods_coex && is_desktop_launcher_root(&dir_path, &exe_path) {
+        return None;
+    }
+    let has_agility_sdk = dir_path.join("D3D12Core.dll").is_file()
+        || dir_path.join("D3D12").join("D3D12Core.dll").is_file();
+    let stuff_dir = if is_mods_coex {
+        dir_path.join("mods").join("menyooStuff")
+    } else {
+        dir_path.join("menyooStuff")
+    };
+    let ini_path = stuff_dir.join("menyooConfig.ini");
+    let has_trainer_uid = read_trainer_config_uid(&ini_path).is_some();
+    let has_menyoo_installed = if is_mods_coex {
+        dir_path.join("mods").join("MenyooDX12.dll").is_file() || stuff_dir.is_dir()
+    } else {
+        stuff_dir.is_dir()
+            || is_menyoo_proxy_dll(&dir_path.join("dxgi.dll"))
+            || is_menyoo_proxy_dll(&dir_path.join("version.dll"))
+    };
+    if !is_mods_coex && !from_engine_tree && !has_agility_sdk && !has_menyoo_installed {
+        return None;
+    }
+
+    let mut score = 0;
+    if has_agility_sdk {
+        score += 40;
+    }
+    if has_trainer_uid {
+        score += 35;
+    }
+    if has_menyoo_installed {
+        score += 25;
+    }
+    if from_engine_tree {
+        score += 20;
+    }
+    if !is_mods_coex {
+        score += 15;
+    }
+
+    let exe_name = exe_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("runner.exe");
+    let folder_hint = dir_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .zip(dir_path.file_name().and_then(|s| s.to_str()))
+        .map(|(gp, p)| format!("{gp}\\{p}"))
+        .or_else(|| {
+            dir_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let label = if is_mods_coex {
+        format!("{exe_name} ({folder_hint} · mods\\ coexistence)")
+    } else if !folder_hint.is_empty() {
+        format!("{exe_name} ({folder_hint})")
+    } else {
+        exe_name.to_owned()
+    };
+
+    Some(DetectedRunnerCandidate {
+        exe_path,
+        dir_path,
+        label,
+        is_mods_coex,
+        has_agility_sdk,
+        has_menyoo_installed,
+        has_trainer_uid,
+        score,
+    })
+}
+
+/// Resolves the best DirectX 12 engine executable from a user-picked `.exe` or folder path.
+/// If the user picks a desktop launcher `.exe` (with `engines\*\bin` or `bin\`), drills down
+/// automatically to the highest-scoring real engine `.exe` (or `mods\` coexistence if present).
+pub fn resolve_best_runner_exe_from_path(picked_path: &Path) -> Option<DetectedRunnerCandidate> {
+    if picked_path.is_dir() {
+        let mut best: Vec<DetectedRunnerCandidate> = find_engine_bin_candidates(picked_path)
+            .into_iter()
+            .filter_map(|d| {
+                let exe = pick_best_exe_in_engine_dir(&d)?;
+                evaluate_engine_candidate(exe, false, true)
+            })
+            .collect();
+        if let Some(direct_exe) = pick_best_exe_in_engine_dir(picked_path)
+            && let Some(cand) = evaluate_engine_candidate(direct_exe, false, true)
+        {
+            best.push(cand);
+        }
+        if picked_path.join("mods").is_dir()
+            && let Some(lr_exe) = pick_launcher_exe_in_mods_root(picked_path)
+            && let Some(cand) = evaluate_engine_candidate(lr_exe, true, false)
+        {
+            best.push(cand);
+        }
+        best.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.exe_path.cmp(&b.exe_path)));
+        return best.into_iter().next();
+    }
+
+    if !picked_path.is_file() || is_console_pe_binary(picked_path) {
+        return None;
+    }
+    let dir = picked_path.parent()?;
+    if is_desktop_launcher_root(dir, picked_path) {
+        let mut inner: Vec<DetectedRunnerCandidate> = find_engine_bin_candidates(dir)
+            .into_iter()
+            .filter_map(|d| {
+                let exe = pick_best_exe_in_engine_dir(&d)?;
+                evaluate_engine_candidate(exe, false, true)
+            })
+            .collect();
+        inner.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.exe_path.cmp(&b.exe_path)));
+        if let Some(best_inner) = inner.into_iter().next() {
+            return Some(best_inner);
+        }
+        if dir.join("mods").is_dir() {
+            return evaluate_engine_candidate(picked_path.to_path_buf(), true, false);
+        }
+        return None;
+    }
+
+    evaluate_engine_candidate(picked_path.to_path_buf(), false, true)
+}
+
+/// Iteratively (stack-safe, depth `<= 3`, cycle-guarded) scans `search_roots` for valid PC
+/// DirectX 12 runner executables, automatically drilling through desktop launcher roots into
+/// `engines\*\bin`, `bin`, and `bins` while skipping console PEs, installers, and build folders.
+pub fn scan_runner_candidates_in_roots(search_roots: &[PathBuf]) -> Vec<DetectedRunnerCandidate> {
+    const MAX_DEPTH: usize = 3;
+    const MAX_DIRS_VISITED: usize = 2500;
+
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    let mut visited_dirs: HashSet<String> = HashSet::new();
+    let mut seen_exes: HashSet<String> = HashSet::new();
+    let mut out: Vec<DetectedRunnerCandidate> = Vec::new();
+
+    for root in search_roots {
+        if root.is_dir() {
+            queue.push_back((root.clone(), 0));
+        }
+    }
+
+    let push_cand = |cand: DetectedRunnerCandidate,
+                     seen_exes: &mut HashSet<String>,
+                     out: &mut Vec<DetectedRunnerCandidate>| {
+        let key = cand.exe_path.to_string_lossy().to_ascii_lowercase();
+        if seen_exes.insert(key) {
+            out.push(cand);
+        }
+    };
+
+    let mut visited_count = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        if visited_count >= MAX_DIRS_VISITED {
+            break;
+        }
+        let norm_key = std::fs::canonicalize(&dir)
+            .unwrap_or_else(|_| dir.clone())
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if !visited_dirs.insert(norm_key) {
+            continue;
+        }
+        visited_count += 1;
+
+        if dir_looks_like_launcher_root(&dir) {
+            for eng_dir in find_engine_bin_candidates(&dir) {
+                if let Some(exe) = pick_best_exe_in_engine_dir(&eng_dir)
+                    && let Some(cand) = evaluate_engine_candidate(exe, false, true)
+                {
+                    push_cand(cand, &mut seen_exes, &mut out);
+                }
+            }
+            if dir.join("mods").is_dir()
+                && let Some(lr_exe) = pick_launcher_exe_in_mods_root(&dir)
+                && let Some(cand) = evaluate_engine_candidate(lr_exe, true, false)
+            {
+                push_cand(cand, &mut seen_exes, &mut out);
+            }
+            continue;
+        }
+
+        if let Some(exe) = pick_best_exe_in_engine_dir(&dir)
+            && let Some(cand) = evaluate_engine_candidate(exe, false, false)
+        {
+            push_cand(cand, &mut seen_exes, &mut out);
+        }
+
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for ent in rd.filter_map(|e| e.ok()) {
+                let p = ent.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let name_low = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                if name_low.starts_with('.') || is_skipped_scan_dir_name(&name_low) {
+                    continue;
+                }
+                queue.push_back((p, depth + 1));
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.has_trainer_uid.cmp(&a.has_trainer_uid))
+            .then_with(|| b.has_menyoo_installed.cmp(&a.has_menyoo_installed))
+            .then_with(|| b.has_agility_sdk.cmp(&a.has_agility_sdk))
+            .then_with(|| a.exe_path.cmp(&b.exe_path))
+    });
+    out
+}
+
+/// Auto-detects PC DirectX 12 runner executables across standard user, AppData, sibling, and
+/// game directories (100% universal, zero hardcoded brand paths).
+pub fn auto_detect_runner_candidates(current_exe_hint: &str) -> Vec<DetectedRunnerCandidate> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut add_root = |p: PathBuf| {
+        if p.is_dir() && !roots.iter().any(|existing| existing == &p) {
+            roots.push(p);
+        }
+    };
+
+    let hint_trimmed = current_exe_hint.trim();
+    if !hint_trimmed.is_empty() {
+        let hp = PathBuf::from(hint_trimmed);
+        if hp.is_dir() {
+            add_root(hp.clone());
+            if let Some(parent) = hp.parent() {
+                add_root(parent.to_path_buf());
+            }
+        } else if let Some(parent) = hp.parent() {
+            add_root(parent.to_path_buf());
+            if let Some(gp) = parent.parent() {
+                add_root(gp.to_path_buf());
+            }
+        }
+    }
+
+    if let Ok(cur_exe) = std::env::current_exe()
+        && let Some(dir) = cur_exe.parent()
+    {
+        add_root(dir.to_path_buf());
+        if let Some(parent) = dir.parent() {
+            add_root(parent.to_path_buf());
+        }
+    }
+
+    for var in ["LOCALAPPDATA", "APPDATA"] {
+        if let Ok(val) = std::env::var(var)
+            && !val.trim().is_empty()
+        {
+            let base = PathBuf::from(val);
+            add_root(base.join("Programs"));
+            add_root(base);
+        }
+    }
+
+    if let Ok(profile_dir) = std::env::var("USERPROFILE")
+        && !profile_dir.trim().is_empty()
+    {
+        let base = PathBuf::from(profile_dir);
+        for sub in ["Downloads", "Desktop", "Documents", "Games"] {
+            add_root(base.join(sub));
+        }
+    }
+
+    for common in [
+        r"C:\Games",
+        r"D:\Games",
+        r"E:\Games",
+        r"C:\LAUNCHERS",
+        r"D:\LAUNCHERS",
+        r"C:\Tools",
+        r"D:\Tools",
+    ] {
+        add_root(PathBuf::from(common));
+    }
+
+    scan_runner_candidates_in_roots(&roots)
 }
 
 /// Builds a synthetic `ServerEntry` from a `DirectConnectTarget` so direct joins share the exact
@@ -894,5 +1606,162 @@ mod v426_direct_connect_tests {
         .expect("real engine bin\\ folder must stage dxgi.dll normally");
         assert!(eng_bin.join("dxgi.dll").is_file());
         assert_eq!(ok_eng.auto_join_path, eng_bin.join("menyooStuff").join("auto_join.json"));
+    }
+
+    #[test]
+    fn v432_unified_player_uid_reuses_and_persists_trainer_ini() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner_dir = tmp.path().join("dx12_runner");
+        let stuff_dir = runner_dir.join("menyooStuff");
+        std::fs::create_dir_all(&stuff_dir).unwrap();
+        let runner_exe = runner_dir.join("engine.exe");
+        std::fs::write(&runner_exe, b"MZ").unwrap();
+
+        // 1. Trainer INI already has a persistent UID -> launcher MUST adopt it instead of generating a second UID!
+        let trainer_uid = "0123456789abcdef0123456789abcdef";
+        let ini_path = stuff_dir.join("menyooConfig.ini");
+        std::fs::write(
+            &ini_path,
+            format!(
+                "; Keep user comment\n[settings]\nlanguage = en\n\n[coop]\nplayer_name = Boss\nplayer_uid = {trainer_uid}\n"
+            ),
+        )
+        .unwrap();
+
+        let mut profile = LauncherProfile::default();
+        profile.runner_exe_path = runner_exe.display().to_string();
+        assert_ne!(profile.player_uid, trainer_uid);
+
+        let res = sync_unified_player_uid(&mut profile, true)
+            .expect("sync_unified_player_uid ok")
+            .expect("some outcome");
+        assert_eq!(res.0, UidSyncOutcome::ImportedFromTrainer);
+        assert_eq!(res.1, ini_path);
+        assert_eq!(profile.player_uid, trainer_uid);
+
+        // 2. Re-syncing reports AlreadySynced.
+        let res2 = sync_unified_player_uid(&mut profile, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(res2.0, UidSyncOutcome::AlreadySynced);
+
+        // 3. Updating UID in launcher exports cleanly to menyooConfig.ini while preserving comments & other keys!
+        let new_uid = "fedcba9876543210fedcba9876543210";
+        profile.player_uid = new_uid.to_owned();
+        let res3 = sync_unified_player_uid(&mut profile, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(res3.0, UidSyncOutcome::ExportedToTrainer);
+        let updated_ini = std::fs::read_to_string(&ini_path).unwrap();
+        assert!(updated_ini.contains("; Keep user comment"));
+        assert!(updated_ini.contains("language = en"));
+        assert!(updated_ini.contains("player_name = Boss"));
+        assert_eq!(read_trainer_config_uid(&ini_path).as_deref(), Some(new_uid));
+
+        // 4. Legacy `[settings] coop_player_uid` fallback also works cleanly.
+        let legacy_ini = tmp.path().join("legacy_menyooConfig.ini");
+        std::fs::write(
+            &legacy_ini,
+            "[settings]\ncoop_player_uid = AABBCCDDEEFF00112233445566778899\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_trainer_config_uid(&legacy_ini).as_deref(),
+            Some("aabbccddeeff00112233445566778899")
+        );
+
+        // 5. Desktop launcher root with `mods\` resolves `mods\menyooStuff\menyooConfig.ini`!
+        let lr_dir = tmp.path().join("LauncherMods");
+        std::fs::create_dir_all(lr_dir.join("_internal")).unwrap();
+        std::fs::create_dir_all(lr_dir.join("mods")).unwrap();
+        let lr_exe = lr_dir.join("FrontEndApp.exe");
+        std::fs::write(&lr_exe, b"MZ").unwrap();
+        let mut p_mods = LauncherProfile::default();
+        p_mods.runner_exe_path = lr_exe.display().to_string();
+        p_mods.player_uid = new_uid.to_owned();
+        let mod_res = sync_unified_player_uid(&mut p_mods, true).unwrap().unwrap();
+        assert_eq!(mod_res.0, UidSyncOutcome::ExportedToTrainer);
+        assert_eq!(
+            mod_res.1,
+            lr_dir.join("mods").join("menyooStuff").join("menyooConfig.ini")
+        );
+        assert_eq!(read_trainer_config_uid(&mod_res.1).as_deref(), Some(new_uid));
+    }
+
+    #[test]
+    fn v432_auto_detect_runner_candidates_drills_through_launcher_roots_and_skips_console_pe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scan_root = tmp.path().join("ScanRoot");
+        std::fs::create_dir_all(&scan_root).unwrap();
+
+        // Helper: craft a minimal console-subsystem (IMAGE_SUBSYSTEM_XBOX = 14) PE header.
+        let mut console_pe = vec![0u8; 512];
+        console_pe[0..2].copy_from_slice(b"MZ");
+        console_pe[0x3C..0x40].copy_from_slice(&(0x80u32).to_le_bytes());
+        console_pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        // Optional header magic PE32+ (0x020B) at 0x80 + 24 = 0x98; subsystem at +68 = 0xDC.
+        console_pe[0x98..0x9A].copy_from_slice(&(0x020Bu16).to_le_bytes());
+        console_pe[0xDC..0xDE].copy_from_slice(&(14u16).to_le_bytes());
+
+        // 1. Desktop launcher root with nested `engines\v2\bin\dx12_engine.exe` + Agility SDK + trainer UID!
+        let lr_root = scan_root.join("MyDesktopFrontend");
+        let eng_bin = lr_root.join("engines").join("v2").join("bin");
+        std::fs::create_dir_all(&eng_bin).unwrap();
+        std::fs::create_dir_all(eng_bin.join("menyooStuff")).unwrap();
+        std::fs::write(lr_root.join("MyLauncher.exe"), b"MZ").unwrap();
+        std::fs::write(eng_bin.join("dx12_engine.exe"), b"MZ").unwrap();
+        std::fs::write(eng_bin.join("D3D12Core.dll"), b"MZ").unwrap();
+        std::fs::write(
+            eng_bin.join("menyooStuff").join("menyooConfig.ini"),
+            "[coop]\nplayer_uid = 11223344556677889900aabbccddeeff\n",
+        )
+        .unwrap();
+
+        // 2. Standalone direct DX12 runner folder with D3D12Core.dll.
+        let direct_dir = scan_root.join("DirectRunner");
+        std::fs::create_dir_all(&direct_dir).unwrap();
+        std::fs::write(direct_dir.join("runner_host.exe"), b"MZ").unwrap();
+        std::fs::write(direct_dir.join("D3D12Core.dll"), b"MZ").unwrap();
+
+        // 3. Console PE folder (MUST be skipped!).
+        let console_dir = scan_root.join("ConsoleBuild");
+        std::fs::create_dir_all(&console_dir).unwrap();
+        std::fs::write(console_dir.join("console_game.exe"), &console_pe).unwrap();
+        std::fs::write(console_dir.join("D3D12Core.dll"), b"MZ").unwrap();
+
+        // 4. Installer-only folder (MUST be skipped!).
+        let setup_dir = scan_root.join("SetupTool");
+        std::fs::create_dir_all(&setup_dir).unwrap();
+        std::fs::write(setup_dir.join("setup_installer.exe"), b"MZ").unwrap();
+        std::fs::write(setup_dir.join("D3D12Core.dll"), b"MZ").unwrap();
+
+        let found = scan_runner_candidates_in_roots(&[scan_root]);
+        assert_eq!(found.len(), 2, "expected exactly 2 valid PC DX12 runners: {found:?}");
+        assert_eq!(
+            found[0].exe_path,
+            eng_bin.join("dx12_engine.exe"),
+            "engine with Agility SDK + existing trainer UID must rank #1"
+        );
+        assert!(found[0].has_agility_sdk);
+        assert!(found[0].has_trainer_uid);
+        assert!(!found[0].is_mods_coex);
+        assert_eq!(found[1].exe_path, direct_dir.join("runner_host.exe"));
+
+        // Picking the outer desktop launcher `.exe` auto-resolves straight into the inner engine `.exe`!
+        let resolved = resolve_best_runner_exe_from_path(&lr_root.join("MyLauncher.exe"))
+            .expect("picking desktop launcher exe must resolve inner engine exe");
+        assert_eq!(resolved.exe_path, eng_bin.join("dx12_engine.exe"));
+    }
+
+    #[test]
+    fn v432_server_toml_emits_allow_trainer_menu_policy() {
+        let mut hc = HostServerConfig::default();
+        assert!(generate_server_toml(&hc).contains(r#"allow_trainer_menu = "everyone""#));
+
+        hc.allow_trainer_menu = "admins".to_owned();
+        assert!(generate_server_toml(&hc).contains(r#"allow_trainer_menu = "admins""#));
+
+        hc.allow_trainer_menu = "off".to_owned();
+        assert!(generate_server_toml(&hc).contains(r#"allow_trainer_menu = "off""#));
     }
 }

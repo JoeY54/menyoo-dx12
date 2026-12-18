@@ -2,6 +2,37 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## [4.3.2] - 2026-12-18
+
+### Installer & Uninstall
+- **Fixed installer `CallDepthOverflow` crash (`#196`, `#171`, `#185`):** Broke the recursive folder-scanning cycle when detecting DirectX 12 launchers and engines (thanks `@Jake2K-234`).
+- **Deeper `[4] Uninstall` detection (`#167`, `#192`):** Uninstall now searches nested launcher/engine subfolders and `mods\` directories for installed copies, restores any `.menyoo_backup` files, and warns `mods\` / ASI loader users that renaming a DLL inside `mods\` still loads it.
+
+### Camera & First-Person
+- **Fixed Native First-Person FOV (`#205`):** Restored Native First-Person FOV applying normally after the v4.3.1 camera regression (thanks `@MoonYueya`).
+- **Smoother custom 3rd-person camera (`#178`):** Fixed custom 3rd-person camera offsets dropping out while aiming rifles/RPGs or flickering when looking behind.
+- **Recovery for stuck first-person saves (`#198`):** Added **Camera -> Force Third Person / Reset View Mode** to exit stuck first-person or Free Cam cleanly.
+
+### Controls, Audio & Languages
+- **`F9` hotkey can now be fully disabled (`#176`, `#190`, `#204`):** Unbinding the Free Cam / Spooner hotkey (`None`) now saves across restarts and stops swallowing `F9` so performance overlays and other tools can use it. Added a 1-click **Disable Free Cam / Spooner Hotkey** button right in `Settings -> Controls`.
+- **Controller shortcuts (`#203`):** Added **Disable All Controller Shortcuts** to mute closed-menu combos while keeping menu navigation, and added an opt-in **Waypoint Controller Combo** (`Off` by default).
+- **10th language pack & Classic Cues (`#205`, `#189`):** Added **Traditional Chinese (`zh-TW`)** (thanks `@MoonYueya`) and opt-in **Settings -> Sound -> Classic Cues** (thanks `@sturq`; custom WAV files still take priority).
+- **Vehicle Density reset (`#191`):** Fixed **Restore Defaults** not resetting Vehicle Density back to `1.00`.
+
+### Multiplayer & Dedicated Servers
+- **Co-Op object & passenger sync fixes (`#197`, `#201`):** Fixed guests spawning repeated duplicate mission objects, fixed Story Partners getting stuck on car roofs when boarding moving cars, stopped nearby independent drivers on motorbikes or cars from falsely attaching as passengers, reduced stationary walking-in-place jitter and phantom aiming when unarmed, and added guards against car-exit and vehicle flip-reset crashes. *(Multiplayer sync still has edge cases across different setups — please report back with logs if any of these still happen in your session.)*
+- **Dedicated server world sync & launcher QoL (`#177`):** Dedicated servers now hold and broadcast authoritative weather and clock state to connected players and late-joiners, support live admin world commands and `allow_trainer_menu` (`everyone` / `admins` / `off`), and the standalone online launcher now shares the same Player UID with `menyooConfig.ini` and includes an automatic engine folder picker.
+
+### Trainer, Weapons, Vehicles, World & BuckMe
+- **Visible bodyguards & squads (`#187`):** Fixed spawned bodyguards and 3v3 squads appearing invisible with floating weapons.
+- **Weapon mods & locker wipe:** Fixed **One-Hit Kill**, **Rapid Fire**, and **Tranquilizer Rounds** not taking effect reliably on held weapons, and added **Remove All Weapons (Incl. Locker)** to clear carried, trunk, and safehouse locker weapons while keeping your phone and fists.
+- **Prevent Shop Lockdown & Infinite Stamina (`#202`):** Fixed **Prevent Shop Lockdown** making shop item prompts blink rapidly (thanks `@hossdaboss405`), and updated **Infinite Stamina** to block stamina drain directly so gym workout progress works properly (thanks `@YanChen1936`).
+- **Mission Launcher safety:** Added guards around Mission Launcher replay calls on early or uninitialized saves to prevent crashes.
+- **Vehicles, teleports, weather, time & appearance (`#51`, `#145`, `#184`, `#200`, `#207`):** Fixed newly saved vehicles losing custom pure-black paint, live license plates, or truck-bed extras; improved far vehicle teleports so they settle cleanly on the ground; fixed **Auto Weather Cycle** transitions to rain not spawning raindrops; kept **1:1 Real Time** from drifting back to default game speed; isolated separate protagonist body profiles on character switches; and improved **Copy Appearance of Nearest NPC** outfit and tint matching.
+- **BuckMe accounts & save repair (`#63`, `#137`):** Updated cash and savings handling to use Story Checking/Savings containers and respect per-tier savings caps, and added **Player -> Cash & Banking -> Repair BuckMe Accounts** to clean up duplicate containers and rebalance over-cap savings tiers without losing cash (thanks `@vanitytm` and `@ellevidente` — please let us know if your save still has deposit issues).
+
+---
+
 ## [4.3.1] - 2026-12-15
 
 ### Open Source & Antivirus False-Positive Fixes

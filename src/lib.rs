@@ -60,8 +60,9 @@ use render::{CANVAS_H, CANVAS_W, MenyooRenderer};
 
 pub use config::{
     block_all_game_input_while_open, controller_passthrough_while_open, controller_support_enabled,
-    set_block_all_game_input_while_open, set_controller_passthrough_while_open,
-    set_controller_support_enabled,
+    disable_pad_shortcuts, set_block_all_game_input_while_open,
+    set_controller_passthrough_while_open, set_controller_support_enabled,
+    set_disable_pad_shortcuts,
 };
 
 static PREVIEW_FORCED: AtomicBool = AtomicBool::new(false);
@@ -90,6 +91,7 @@ static PREV_F6: AtomicBool = AtomicBool::new(false);
 static PREV_FC_TOG: AtomicBool = AtomicBool::new(false);
 static PREV_DETACHED_CAM_KEY: AtomicBool = AtomicBool::new(false);
 static PREV_PAD_DETACHED_CAM_COMBO: AtomicBool = AtomicBool::new(false);
+static PREV_PAD_WAYPOINT_COMBO: AtomicBool = AtomicBool::new(false);
 /// `v4.2.9` (`@scortyshow` & Sweep #205): Classic Spooner (`F9`) closed-menu input & `F6` waypoint swallow state.
 static WAYPOINT_HOTKEY_ACTIVE: AtomicBool = AtomicBool::new(true);
 static SPOONER_LMB_HELD: AtomicBool = AtomicBool::new(false);
@@ -443,7 +445,10 @@ fn sync_capture_flags(state: &MenyooState) {
         PAD_TEXT_PROMPT_CANCEL_WAIT_RELEASE.store(false, Ordering::Release);
     }
     BRIDGE.text_prompt_active.store(prompt_active, Ordering::Release);
-    AWAITING_REBIND_ACTIVE.store(rebind_active, Ordering::Release);
+    let was_rebind_active = AWAITING_REBIND_ACTIVE.swap(rebind_active, Ordering::AcqRel);
+    if (rebind_active && !was_rebind_active) || !rebind_active {
+        REBIND_WAIT_RELEASE.store(true, Ordering::Release);
+    }
     BRIDGE.awaiting_rebind.store(rebind_active, Ordering::Release);
     DISPLAY_FPS_ACTIVE.store(state.cfg.display_fps, Ordering::Relaxed);
     DISPLAY_TELEMETRY_ACTIVE.store(state.cfg.display_telemetry, Ordering::Relaxed);
@@ -897,6 +902,7 @@ fn reset_focus_input_state(clear_latches: bool) {
     PREV_FC_TOG.store(false, Ordering::Relaxed);
     PREV_DETACHED_CAM_KEY.store(false, Ordering::Relaxed);
     PREV_PAD_DETACHED_CAM_COMBO.store(false, Ordering::Relaxed);
+    PREV_PAD_WAYPOINT_COMBO.store(false, Ordering::Relaxed);
     PREV_SPOONER_UP.store(false, Ordering::Relaxed);
     PREV_SPOONER_DEL.store(false, Ordering::Relaxed);
     PREV_SPOONER_C.store(false, Ordering::Relaxed);
@@ -1008,6 +1014,23 @@ fn detached_cam_pad_combo_mask(preset: u8) -> u32 {
         2 => RB_BTN | RIGHT,
         3 => LB_BTN | RIGHT,
         _ => RB_BTN | LEFT,
+    }
+}
+
+/// Maps `BRIDGE.waypoint_pad_combo` preset (`0..=3`) to `BRIDGE.pad_buttons` chord bits
+/// (`0 = Off`, `1 = RB + D-Pad Up`, `2 = LB + D-Pad Down`, `3 = RB + D-Pad Down`).
+#[cfg(not(feature = "coop-standalone"))]
+#[inline]
+fn waypoint_pad_combo_mask(preset: u8) -> u32 {
+    const UP: u32 = 0x0040;
+    const DOWN: u32 = 0x0080;
+    const LB_BTN: u32 = 0x0400;
+    const RB_BTN: u32 = 0x0800;
+    match preset {
+        1 => RB_BTN | UP,
+        2 => LB_BTN | DOWN,
+        3 => RB_BTN | DOWN,
+        _ => 0,
     }
 }
 
@@ -2230,6 +2253,8 @@ fn runtime() -> &'static Mutex<Runtime> {
         let ctrl_on = env_controller_support_override().unwrap_or(state.cfg.controller_support);
         config::set_controller_support_enabled(ctrl_on);
         config::set_controller_passthrough_while_open(state.cfg.controller_passthrough_while_open);
+        config::set_disable_pad_shortcuts(state.cfg.disable_pad_shortcuts);
+        config::set_block_all_game_input_while_open(state.cfg.block_all_game_input_while_open);
         sync_capture_flags(&state);
         i18n::init_languages(&state.stuff_dir, &state.cfg.language);
         scripts::init_scripts(&state.stuff_dir);
@@ -5362,9 +5387,9 @@ fn poll_keyboard_now() {
     //    then capture the very next pressed key (Esc cancels, Backspace clears to None)!
     if rt.state.pending_rebind.is_some() {
         let is_pad_combo = rt.state.pending_rebind == Some(menu::REBIND_SLOT_PAD_OPEN_COMBO);
-        if REBIND_WAIT_RELEASE.load(Ordering::Relaxed) {
+        if REBIND_WAIT_RELEASE.load(Ordering::Acquire) {
             if !key_down(0x0D) && !key_down(0x65) && !key_down(0x01) {
-                REBIND_WAIT_RELEASE.store(false, Ordering::Relaxed);
+                REBIND_WAIT_RELEASE.store(false, Ordering::Release);
             }
             sync_capture_flags(&rt.state);
             return;
@@ -6067,15 +6092,17 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
     if !was_open_before {
         PAD_TIMER_NEEDS_SYNC.store(true, Ordering::Relaxed);
     }
-    // `v4.2.9` (`@dsr1234`, `@blade707lavish`): Configurable controller combo toggles Classic Menyoo
-    // Cinematic Free Cam while the menu is closed:
-    // `0 = Off`, `1 = RB + D-Pad Left` (default), `2 = RB + D-Pad Right`, `3 = LB + D-Pad Right`.
+    // `v4.2.9` (`@dsr1234`, `@blade707lavish`) + `v4.3.2` (`GH #203`, `@lucasmucas`):
+    // Closed-menu controller shortcut chords (Free Cam / Spooner & Teleport to Waypoint),
+    // both suppressed cleanly when `disable_pad_shortcuts` is enabled.
     #[cfg(not(feature = "coop-standalone"))]
     {
+        let shortcuts_disabled = config::disable_pad_shortcuts();
         let det_pad_mask = detached_cam_pad_combo_mask(
             BRIDGE.detached_cam_pad_combo.load(Ordering::Relaxed),
         );
-        let det_pad_allowed = det_pad_mask != 0
+        let det_pad_allowed = !shortcuts_disabled
+            && det_pad_mask != 0
             && !was_open_before
             && pad_connected
             && !open
@@ -6090,6 +6117,30 @@ fn feed_gamepad_buttons_inner(buttons: u32, pad_connected: bool) -> bool {
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
             if !rt.state.is_open && rt.state.text_prompt.is_none() && rt.state.pending_rebind.is_none() {
                 rt.state.trigger_detached_cam_hotkey();
+                sync_capture_flags(&rt.state);
+                return false;
+            }
+        }
+
+        let wp_pad_mask = waypoint_pad_combo_mask(
+            BRIDGE.waypoint_pad_combo.load(Ordering::Relaxed),
+        );
+        let wp_pad_allowed = !shortcuts_disabled
+            && wp_pad_mask != 0
+            && !was_open_before
+            && pad_connected
+            && !open
+            && (!combo_on || combo_mask != wp_pad_mask);
+        let wp_pad_held = wp_pad_allowed && (effective & wp_pad_mask) == wp_pad_mask;
+        let wp_pad_rising =
+            wp_pad_held && !PREV_PAD_WAYPOINT_COMBO.swap(wp_pad_held, Ordering::Relaxed);
+        if !wp_pad_held {
+            PREV_PAD_WAYPOINT_COMBO.store(false, Ordering::Relaxed);
+        }
+        if wp_pad_rising {
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            if !rt.state.is_open && rt.state.text_prompt.is_none() && rt.state.pending_rebind.is_none() {
+                rt.state.trigger_waypoint_pad_combo();
                 sync_capture_flags(&rt.state);
                 return false;
             }
@@ -11827,6 +11878,140 @@ mod tests {
         config::set_controller_support_enabled(prev_ctrl);
         hook::set_spooner_cam_active(prev_sc);
         hook::set_loop_mask_ex(prev_ex);
+        PREVIEW_FORCED.store(prev_en, Ordering::SeqCst);
+    }
+
+    #[cfg(not(feature = "coop-standalone"))]
+    #[test]
+    fn v432_f9_disabled_waypoint_pad_combo_and_disable_pad_shortcuts_input_tests() {
+        let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_en = PREVIEW_FORCED.swap(true, Ordering::SeqCst);
+        // Init `runtime()` first so any on-disk INI cannot overwrite test atomics below.
+        with_state_mut(|s| s.close_menu());
+        let prev_det_vk = BRIDGE.detached_cam_hotkey_vk.load(Ordering::Relaxed);
+        let prev_det_pad = BRIDGE.detached_cam_pad_combo.load(Ordering::Relaxed);
+        let prev_wp_pad = BRIDGE.waypoint_pad_combo.load(Ordering::Relaxed);
+        let prev_dis_pad = config::disable_pad_shortcuts();
+        let prev_ctrl = config::controller_support_enabled();
+        let prev_combo_on = config::pad_open_combo_enabled();
+        let prev_combo_mask = config::pad_open_combo_mask();
+        let prev_combo_trig = config::pad_open_combo_trigger();
+
+        reset_focus_input_state(true);
+        config::set_controller_support_enabled(true);
+        config::set_pad_open_combo_config_ordered(true, config::PAD_OPEN_COMBO_DEFAULT, 0);
+        let _ = feed_gamepad_buttons_inner(0, true);
+
+        // 1. Disabling F9 (detached_cam_hotkey_vk = 0) never swallows VK_F9 (0x78) or SDL F9 (66).
+        with_state_mut(|s| {
+            s.close_menu();
+            s.pending_rebind = None;
+            s.cfg.detached_cam_hotkey_vk = 0x78;
+            s.sync_bridge();
+            sync_capture_flags(s);
+        });
+        assert!(blocks_game_vk_with_mods(0x78, false, false), "active F9 must swallow VK_F9");
+        assert!(blocks_game_sdl_scancode_with_mods(66, false, false), "active F9 must swallow SDL F9");
+
+        with_state_mut(|s| {
+            s.cfg.detached_cam_hotkey_vk = 0;
+            s.sync_bridge();
+            sync_capture_flags(s);
+        });
+        assert!(!blocks_game_vk_with_mods(0x78, false, false), "disabled F9 must NEVER swallow VK_F9");
+        assert!(!blocks_game_sdl_scancode_with_mods(66, false, false), "disabled F9 must NEVER swallow SDL F9");
+
+        // 2. Entering keybind capture via sync_capture_flags always arms REBIND_WAIT_RELEASE.
+        REBIND_WAIT_RELEASE.store(false, Ordering::Release);
+        with_state_mut(|s| {
+            s.pending_rebind = Some(9);
+            sync_capture_flags(s);
+        });
+        assert!(REBIND_WAIT_RELEASE.load(Ordering::Acquire), "entering rebind must wait for Enter/LMB release");
+        with_state_mut(|s| {
+            s.pending_rebind = None;
+            sync_capture_flags(s);
+        });
+        // Clear the post-rebind 250ms grace latch before exercising live closed-menu pad chords.
+        reset_focus_input_state(true);
+        let _ = feed_gamepad_buttons_inner(0, true);
+
+        // 3. Waypoint controller combo bitmasks map cleanly without colliding with default RB+Down open combo on presets 1 & 2.
+        assert_eq!(waypoint_pad_combo_mask(0), 0);
+        assert_eq!(waypoint_pad_combo_mask(1), 0x0800 | 0x0040); // RB + D-Pad Up
+        assert_eq!(waypoint_pad_combo_mask(2), 0x0400 | 0x0080); // LB + D-Pad Down
+        assert_eq!(waypoint_pad_combo_mask(3), 0x0800 | 0x0080); // RB + D-Pad Down
+
+        // 4. disable_pad_shortcuts = true suppresses BOTH Free Cam & Waypoint controller chords
+        //    while keeping Controller Open Combo (`RB + Down`) and open-menu nav 100% functional!
+        with_state_mut(|s| {
+            s.close_menu();
+            s.toasts.clear();
+            s.detached_cam_mode = false;
+            s.spooner_mode = false;
+            s.cfg.detached_cam_pad_combo = 1; // RB + Left
+            s.cfg.waypoint_pad_combo = 1;     // RB + Up
+            s.cfg.disable_pad_shortcuts = true;
+            config::set_disable_pad_shortcuts(true);
+            s.sync_bridge();
+            sync_capture_flags(s);
+        });
+        // Press RB + Left (0x0900) -> must NOT trigger Free Cam / Spooner!
+        let _ = feed_gamepad_buttons_inner(0x0800 | 0x0100, true);
+        let _ = feed_gamepad_buttons_inner(0, true);
+        with_state_mut(|s| {
+            assert!(!s.detached_cam_mode && !s.spooner_mode, "disable_pad_shortcuts must block FreeCam combo");
+        });
+        // Press RB + Up (0x0840) -> must NOT trigger Waypoint!
+        let _ = feed_gamepad_buttons_inner(0x0800 | 0x0040, true);
+        let _ = feed_gamepad_buttons_inner(0, true);
+        with_state_mut(|s| {
+            assert!(s.toasts.is_empty(), "disable_pad_shortcuts must block Waypoint combo");
+        });
+        // Controller Open Combo (`RB + Down` = 0x0880) STILL opens Menyoo!
+        let _ = feed_gamepad_buttons_inner(0x0800, true);
+        let _ = feed_gamepad_buttons_inner(0x0800 | 0x0080, true);
+        let _ = feed_gamepad_buttons_inner(0, true);
+        with_state_mut(|s| {
+            assert!(s.is_open, "Controller Open Combo must still open menu when pad shortcuts are disabled");
+            s.close_menu();
+            sync_capture_flags(s);
+        });
+
+        // 5. With disable_pad_shortcuts = false, RB + Up fires Waypoint combo cleanly!
+        with_state_mut(|s| {
+            s.toasts.clear();
+            s.cfg.disable_pad_shortcuts = false;
+            config::set_disable_pad_shortcuts(false);
+            s.sync_bridge();
+            sync_capture_flags(s);
+        });
+        let _ = feed_gamepad_buttons_inner(0x0800 | 0x0040, true);
+        let _ = feed_gamepad_buttons_inner(0, true);
+        with_state_mut(|s| {
+            assert!(!s.toasts.is_empty(), "active Waypoint pad combo must fire TeleportWaypoint");
+            s.toasts.clear();
+        });
+
+        // Restore all globals cleanly
+        with_state_mut(|s| {
+            s.close_menu();
+            s.detached_cam_mode = false;
+            s.spooner_mode = false;
+            s.cfg.detached_cam_hotkey_vk = prev_det_vk;
+            s.cfg.detached_cam_pad_combo = prev_det_pad;
+            s.cfg.waypoint_pad_combo = prev_wp_pad;
+            s.cfg.disable_pad_shortcuts = prev_dis_pad;
+            s.sync_bridge();
+            sync_capture_flags(s);
+        });
+        config::set_disable_pad_shortcuts(prev_dis_pad);
+        config::set_controller_support_enabled(prev_ctrl);
+        config::set_pad_open_combo_config_ordered(prev_combo_on, prev_combo_mask, prev_combo_trig);
+        BRIDGE.detached_cam_hotkey_vk.store(prev_det_vk, Ordering::Relaxed);
+        BRIDGE.detached_cam_pad_combo.store(prev_det_pad, Ordering::Relaxed);
+        BRIDGE.waypoint_pad_combo.store(prev_wp_pad, Ordering::Relaxed);
+        reset_focus_input_state(true);
         PREVIEW_FORCED.store(prev_en, Ordering::SeqCst);
     }
 

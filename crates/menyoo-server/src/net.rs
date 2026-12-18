@@ -41,12 +41,15 @@ const AOI_FAR_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
 /// `v4.2.8` Maximum server-permitted PvP `DamageHit` payload per shot.
 const SERVER_MAX_DAMAGE_HIT: f32 = 500.0;
 
-use crate::config::{SERVER_VERSION, ServerConfig};
+use crate::config::{SERVER_VERSION, ServerConfig, TrainerMenuPolicy};
 use crate::db::{
     ServerDb, generate_password_salt, hash_account_password, verify_account_password,
 };
 use crate::lua_rt::LuaRuntime;
-use crate::state::{LivePlayer, ServerAction, ServerShared, fallback_player_uid};
+use crate::state::{
+    LivePlayer, ServerAction, ServerShared, ServerWorldState, fallback_player_uid,
+    weather_idx_to_name, weather_name_to_idx,
+};
 
 /// Admin console commands accepted via stdin or programmatic `DedicatedServerHandle::send_command`.
 #[derive(Clone, Debug)]
@@ -60,6 +63,13 @@ pub enum ConsoleCommand {
     UnbanIp { ip: String },
     Op { target_uid_or_id: String },
     Deop { target_uid_or_id: String },
+    Weather(String),
+    Time { hour: u8, minute: u8 },
+    ClockPaused(bool),
+    Traffic { empty_world: bool },
+    Pvp(bool),
+    FairPlay(bool),
+    Trainer(TrainerMenuPolicy),
     Reload,
     Stop,
 }
@@ -207,7 +217,37 @@ impl Drop for DedicatedServerHandle {
     }
 }
 
-/// Parses a console line (`status`, `players`, `say ...`, `kick ...`, `ban ...`, `op ...`, `deop ...`, `reload`, `stop`).
+/// Parses `"on"`/`"off"`/`"true"`/`"false"`/`"1"`/`"0"`/`"enable"`/`"disable"` booleans.
+fn parse_bool_arg(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" | "enable" | "enabled" | "pause" | "freeze" => Some(true),
+        "off" | "false" | "0" | "no" | "disable" | "disabled" | "resume" | "unfreeze" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parses `"HH"`, `"HH MM"`, or `"HH:MM"` into clamped `(hour 0..=23, minute 0..=59)`.
+fn parse_time_args(raw: &str) -> Option<(u8, u8)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((h_s, m_s)) = trimmed.split_once(':') {
+        let h = h_s.trim().parse::<u16>().ok()?;
+        let m = m_s.trim().parse::<u16>().ok()?;
+        return Some((h.min(23) as u8, m.min(59) as u8));
+    }
+    let mut parts = trimmed.split_whitespace();
+    let h = parts.next()?.parse::<u16>().ok()?;
+    let m = match parts.next() {
+        Some(ms) => ms.parse::<u16>().ok()?,
+        None => 0,
+    };
+    Some((h.min(23) as u8, m.min(59) as u8))
+}
+
+/// Parses a console line (`status`, `players`, `say ...`, `weather ...`, `time ...`, `traffic ...`,
+/// `pvp ...`, `fairplay ...`, `trainer ...`, `kick ...`, `ban ...`, `op ...`, `deop ...`, `reload`, `stop`).
 pub fn parse_console_command(line: &str) -> Option<ConsoleCommand> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -220,6 +260,35 @@ pub fn parse_console_command(line: &str) -> Option<ConsoleCommand> {
         "status" => Some(ConsoleCommand::Status),
         "players" | "list" => Some(ConsoleCommand::Players),
         "say" | "broadcast" if !rest.is_empty() => Some(ConsoleCommand::Say(rest.to_owned())),
+        "weather" if !rest.is_empty() => Some(ConsoleCommand::Weather(rest.to_owned())),
+        "time" => {
+            let (hour, minute) = parse_time_args(rest)?;
+            Some(ConsoleCommand::Time { hour, minute })
+        }
+        "pauseclock" | "freezetime" => {
+            let paused = if rest.is_empty() {
+                true
+            } else {
+                parse_bool_arg(rest)?
+            };
+            Some(ConsoleCommand::ClockPaused(paused))
+        }
+        "traffic" => match rest.to_ascii_lowercase().as_str() {
+            "empty" | "off" | "0" | "false" | "none" => Some(ConsoleCommand::Traffic {
+                empty_world: true,
+            }),
+            "normal" | "on" | "1" | "true" => Some(ConsoleCommand::Traffic {
+                empty_world: false,
+            }),
+            _ => None,
+        },
+        "emptyworld" => {
+            let empty = parse_bool_arg(rest)?;
+            Some(ConsoleCommand::Traffic { empty_world: empty })
+        }
+        "pvp" | "ff" => Some(ConsoleCommand::Pvp(parse_bool_arg(rest)?)),
+        "fairplay" => Some(ConsoleCommand::FairPlay(parse_bool_arg(rest)?)),
+        "trainer" => Some(ConsoleCommand::Trainer(TrainerMenuPolicy::parse(rest)?)),
         "kick" => {
             let mut kp = rest.splitn(2, char::is_whitespace);
             let id = kp.next()?.parse::<u32>().ok()?;
@@ -295,6 +364,9 @@ struct ServerLoopCtx {
     addr_to_id: HashMap<SocketAddr, u32>,
     next_peer_id: u32,
     chat_seq: u16,
+    story_seq: u16,
+    clock_accum_secs: f64,
+    world_policy_dirty: bool,
     world_sync_authority_id: u32,
     active_tag_active: bool,
     active_tag_it_peer_id: u32,
@@ -376,12 +448,618 @@ impl ServerLoopCtx {
         st.flags &= !DEDICATED_STRIPPED_CLIENT_POLICY_FLAGS;
         if authority_id != 0 && player_id == authority_id {
             st.flags |= FLAG_IS_HOST;
+            if self.cfg.empty_world || self.world_policy_dirty {
+                st.flags |= FLAG_WORLD_POLICY_AUTH;
+                if self.cfg.empty_world {
+                    st.flags |= FLAG_EMPTY_WORLD;
+                } else {
+                    st.flags |= FLAG_SYNC_WORLD;
+                }
+            }
         }
         if self.cfg.friendly_fire {
             st.flags |= FLAG_FRIENDLY_FIRE;
         }
         if self.cfg.fair_play_no_godmode {
             st.flags |= FLAG_FAIR_PLAY_NO_GODMODE;
+        }
+    }
+
+    /// Sends authoritative `ServerWorldState` (and companion `StorySyncMsg::WorldEnvSync` when
+    /// extended environment flags such as snow/clock-pause/rain are active) to a single address.
+    fn send_world_state_to_addr(
+        &mut self,
+        addr: SocketAddr,
+        target_peer_id: u32,
+        world: ServerWorldState,
+        critical: bool,
+    ) {
+        if !world.is_configured() {
+            return;
+        }
+        let ws_pkt = CoopEvent {
+            peer_id: 0,
+            kind: CoopEventKind::ServerWorldState {
+                weather_idx: world.weather_idx,
+                hour: world.hour,
+                minute: world.minute,
+            },
+        }
+        .encode();
+        if critical {
+            self.send_critical(addr, &ws_pkt);
+        } else {
+            let _ = self.sock.send_to(&ws_pkt, addr);
+        }
+        if world.has_extended_env() {
+            let auth_sender = if self.world_sync_authority_id != 0
+                && self.world_sync_authority_id != target_peer_id
+            {
+                self.world_sync_authority_id
+            } else {
+                u32::MAX
+            };
+            self.story_seq = self.story_seq.wrapping_add(1).max(1);
+            let env_pkt = StorySyncPacket {
+                peer_id: auth_sender,
+                seq: self.story_seq,
+                flags: 0,
+                msg: StorySyncMsg::WorldEnvSync {
+                    weather_id: i32::from(world.weather_idx),
+                    hour: if world.hour >= 0 {
+                        world.hour.clamp(0, 23) as u8
+                    } else {
+                        12
+                    },
+                    minute: if world.minute >= 0 {
+                        world.minute.clamp(0, 59) as u8
+                    } else {
+                        0
+                    },
+                    snow_active: world.snow_active,
+                    clock_paused: world.clock_paused,
+                    rain_level: world.rain_level.clamp(0.0, 1.0),
+                },
+            }
+            .encode();
+            if critical {
+                self.send_critical(addr, &env_pkt);
+            } else {
+                let _ = self.sock.send_to(&env_pkt, addr);
+            }
+        }
+    }
+
+    /// Broadcasts the current authoritative `ServerWorldState` to all authenticated players
+    /// (optionally excluding `exclude_id`, or `0` to include everyone).
+    fn broadcast_world_state(&mut self, exclude_id: u32, critical: bool) {
+        let (world, recipients): (ServerWorldState, Vec<(u32, SocketAddr)>) =
+            match self.shared.lock() {
+                Ok(g) => (
+                    g.world,
+                    g.players
+                        .values()
+                        .filter(|p| p.authenticated && p.id != exclude_id)
+                        .map(|p| (p.id, p.addr))
+                        .collect(),
+                ),
+                Err(_) => return,
+            };
+        if !world.is_configured() {
+            return;
+        }
+        for (pid, addr) in recipients {
+            self.send_world_state_to_addr(addr, pid, world, critical);
+        }
+    }
+
+    /// Applies an authoritative world weather/clock/environment mutation and broadcasts it
+    /// immediately to connected players.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_global_world_update(
+        &mut self,
+        actor: &str,
+        exclude_id: u32,
+        weather: Option<i16>,
+        clock: Option<(i8, i8)>,
+        snow: Option<bool>,
+        clock_paused: Option<bool>,
+        rain_level: Option<f32>,
+    ) -> ServerWorldState {
+        let updated = {
+            let mut guard = self.shared.lock().expect("shared mutex");
+            if let Some(w_idx) = weather {
+                guard.world.weather_idx = w_idx.clamp(0, 32);
+                if snow.is_none() {
+                    guard.world.snow_active = matches!(guard.world.weather_idx, 10..=13);
+                }
+                if rain_level.is_none() {
+                    guard.world.rain_level = match guard.world.weather_idx {
+                        6 => 0.65,
+                        7 => 0.95,
+                        _ => 0.0,
+                    };
+                }
+            }
+            if let Some((h, m)) = clock {
+                guard.world.hour = h.clamp(0, 23);
+                guard.world.minute = m.clamp(0, 59);
+            }
+            if let Some(s) = snow {
+                guard.world.snow_active = s;
+            }
+            if let Some(cp) = clock_paused {
+                guard.world.clock_paused = cp;
+            }
+            if let Some(rl) = rain_level {
+                guard.world.rain_level = if rl.is_finite() {
+                    rl.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+            let w = guard.world;
+            guard.push_log(format!(
+                "[world] {actor} updated world: weather={} ({}), time={:02}:{:02}, snow={}, paused={}",
+                w.weather_idx,
+                weather_idx_to_name(w.weather_idx),
+                w.hour.max(0),
+                w.minute.max(0),
+                w.snow_active,
+                w.clock_paused
+            ));
+            w
+        };
+        if clock.is_some() {
+            self.clock_accum_secs = 0.0;
+        }
+        self.broadcast_world_state(exclude_id, true);
+        updated
+    }
+
+    /// Broadcasts updated session policy flags (PvP / Fair-Play / Empty-World / Trainer Menu)
+    /// to every connected player and refreshes master-relay metadata immediately.
+    fn broadcast_policy_update(&mut self, title: &str, body: &str) {
+        let notify = CoopEvent {
+            peer_id: 0,
+            kind: CoopEventKind::ServerNotify {
+                title: title.to_owned(),
+                body: body.to_owned(),
+            },
+        }
+        .encode();
+        self.send_to_target_critical(0, &notify);
+
+        let policy_flags = self.cfg.server_policy_flags();
+        let authority_id = self.world_sync_authority_id;
+        let (peer_addrs, restamped_states): (Vec<(u32, SocketAddr)>, Vec<(u32, [u8; 160])>) =
+            match self.shared.lock() {
+                Ok(g) => {
+                    let peers = g.players.values().map(|p| (p.id, p.addr)).collect();
+                    let states = g
+                        .players
+                        .values()
+                        .filter_map(|p| {
+                            p.last_state.as_ref().map(|prev| {
+                                let mut st = prev.clone();
+                                self.stamp_server_state_flags(&mut st, p.id, authority_id);
+                                (p.id, st.encode())
+                            })
+                        })
+                        .collect();
+                    (peers, states)
+                }
+                Err(_) => return,
+            };
+
+        for (pid, addr) in &peer_addrs {
+            let reply = DedicatedAuthReply {
+                accepted: true,
+                assigned_peer_id: *pid,
+                max_players: self.cfg.max_players,
+                message: body.to_owned(),
+            }
+            .encode_with_flags(policy_flags);
+            let _ = self.sock.send_to(&reply, *addr);
+        }
+        for (sender_id, bytes) in restamped_states {
+            for (recv_id, addr) in &peer_addrs {
+                if *recv_id != sender_id {
+                    let _ = self.sock.send_to(&bytes, *addr);
+                }
+            }
+        }
+        self.send_authority_sync_to_all();
+        self.send_master_heartbeat();
+    }
+
+    /// Handles built-in server & Admin chat slash commands (invoked as fallback when no Lua
+    /// resource registered the command). Returns `true` if handled.
+    fn handle_builtin_chat_command(
+        &mut self,
+        player: &LivePlayer,
+        src: SocketAddr,
+        cmd_lower: &str,
+        args: &[String],
+    ) -> bool {
+        let is_admin = player.is_admin() || self.cfg.is_configured_admin(&player.uid, &player.name);
+        let require_admin = |this: &mut Self| -> bool {
+            if is_admin {
+                true
+            } else {
+                this.send_server_chat(
+                    src,
+                    "Admin privileges required for this command.".to_owned(),
+                );
+                false
+            }
+        };
+
+        match cmd_lower {
+            "settings" | "world" => {
+                let w = self
+                    .shared
+                    .lock()
+                    .map(|g| g.world)
+                    .unwrap_or_default();
+                let weather_lbl = if w.weather_idx >= 0 {
+                    format!("{} ({})", weather_idx_to_name(w.weather_idx), w.weather_idx)
+                } else {
+                    "auto".to_owned()
+                };
+                let time_lbl = if w.hour >= 0 {
+                    format!(
+                        "{:02}:{:02}{}",
+                        w.hour.clamp(0, 23),
+                        w.minute.max(0).min(59),
+                        if w.clock_paused { " [paused]" } else { "" }
+                    )
+                } else {
+                    "auto".to_owned()
+                };
+                let msg = format!(
+                    "World: weather={weather_lbl} | time={time_lbl} | snow={} | traffic={} | pvp={} | fairplay={} | trainer={}",
+                    if w.snow_active { "on" } else { "off" },
+                    if self.cfg.empty_world { "empty" } else { "normal" },
+                    if self.cfg.friendly_fire { "on" } else { "off" },
+                    if self.cfg.fair_play_no_godmode { "on" } else { "off" },
+                    self.cfg.trainer_menu_policy().as_str()
+                );
+                self.send_server_chat(src, msg);
+                true
+            }
+            "help" => {
+                let msg = if is_admin {
+                    "Commands: /world, /weather <name|idx>, /time <h> [m], /snow <on|off>, /pauseclock <on|off>, /traffic <normal|empty>, /pvp <on|off>, /fairplay <on|off>, /trainer <everyone|admins|off>, /kick <id|name>, /ban <id|uid>, /op <target>, /deop <target>"
+                } else {
+                    "Commands: /world (view current server weather, time & rules)"
+                };
+                self.send_server_chat(src, msg.to_owned());
+                true
+            }
+            "weather" => {
+                if !require_admin(self) {
+                    return true;
+                }
+                let Some(arg) = args.first() else {
+                    self.send_server_chat(
+                        src,
+                        "Usage: /weather <extrasunny|clear|clouds|foggy|overcast|rain|thunder|snow|blizzard|0..32>".to_owned(),
+                    );
+                    return true;
+                };
+                let Some(idx) = weather_name_to_idx(arg) else {
+                    self.send_server_chat(src, format!("Unknown weather '{arg}'."));
+                    return true;
+                };
+                let actor = format!("admin '{}'", player.name);
+                self.apply_global_world_update(&actor, 0, Some(idx), None, None, None, None);
+                self.send_server_chat(
+                    src,
+                    format!("Server weather set to {} ({idx}) for all players.", weather_idx_to_name(idx)),
+                );
+                true
+            }
+            "time" => {
+                if !require_admin(self) {
+                    return true;
+                }
+                let joined = args.join(" ");
+                let Some((h, m)) = parse_time_args(&joined) else {
+                    self.send_server_chat(src, "Usage: /time <0..23> [0..59] (or HH:MM).".to_owned());
+                    return true;
+                };
+                let actor = format!("admin '{}'", player.name);
+                self.apply_global_world_update(
+                    &actor,
+                    0,
+                    None,
+                    Some((h as i8, m as i8)),
+                    None,
+                    None,
+                    None,
+                );
+                self.send_server_chat(
+                    src,
+                    format!("Server time set to {h:02}:{m:02} for all players."),
+                );
+                true
+            }
+            "snow" => {
+                if !require_admin(self) {
+                    return true;
+                }
+                let next_snow = if let Some(arg) = args.first() {
+                    let Some(b) = parse_bool_arg(arg) else {
+                        self.send_server_chat(src, "Usage: /snow <on|off>.".to_owned());
+                        return true;
+                    };
+                    b
+                } else {
+                    !self
+                        .shared
+                        .lock()
+                        .map(|g| g.world.snow_active)
+                        .unwrap_or(false)
+                };
+                let actor = format!("admin '{}'", player.name);
+                self.apply_global_world_update(
+                    &actor,
+                    0,
+                    if next_snow { Some(10) } else { None },
+                    None,
+                    Some(next_snow),
+                    None,
+                    None,
+                );
+                self.send_server_chat(
+                    src,
+                    format!(
+                        "Server snow {} for all players.",
+                        if next_snow { "enabled" } else { "disabled" }
+                    ),
+                );
+                true
+            }
+            "pauseclock" | "freezetime" => {
+                if !require_admin(self) {
+                    return true;
+                }
+                let next_paused = if let Some(arg) = args.first() {
+                    let Some(b) = parse_bool_arg(arg) else {
+                        self.send_server_chat(src, "Usage: /pauseclock <on|off>.".to_owned());
+                        return true;
+                    };
+                    b
+                } else {
+                    !self
+                        .shared
+                        .lock()
+                        .map(|g| g.world.clock_paused)
+                        .unwrap_or(false)
+                };
+                let actor = format!("admin '{}'", player.name);
+                self.apply_global_world_update(
+                    &actor,
+                    0,
+                    None,
+                    None,
+                    None,
+                    Some(next_paused),
+                    None,
+                );
+                self.send_server_chat(
+                    src,
+                    format!(
+                        "Server clock {} for all players.",
+                        if next_paused { "paused" } else { "resumed" }
+                    ),
+                );
+                true
+            }
+            "traffic" | "emptyworld" => {
+                if !require_admin(self) {
+                    return true;
+                }
+                let Some(arg) = args.first() else {
+                    self.send_server_chat(
+                        src,
+                        "Usage: /traffic <normal|empty> (or /emptyworld <on|off>).".to_owned(),
+                    );
+                    return true;
+                };
+                let empty_world = if cmd_lower == "emptyworld" {
+                    let Some(b) = parse_bool_arg(arg) else {
+                        self.send_server_chat(src, "Usage: /emptyworld <on|off>.".to_owned());
+                        return true;
+                    };
+                    b
+                } else {
+                    match arg.to_ascii_lowercase().as_str() {
+                        "empty" | "off" | "0" | "false" | "none" => true,
+                        "normal" | "on" | "1" | "true" => false,
+                        _ => {
+                            self.send_server_chat(
+                                src,
+                                "Usage: /traffic <normal|empty>.".to_owned(),
+                            );
+                            return true;
+                        }
+                    }
+                };
+                self.cfg.empty_world = empty_world;
+                self.world_policy_dirty = true;
+                let msg = if empty_world {
+                    "World traffic & crowds set to EMPTY WORLD by admin."
+                } else {
+                    "World traffic & crowds set to NORMAL by admin."
+                };
+                if let Ok(mut guard) = self.shared.lock() {
+                    guard.push_log(format!("[policy] admin '{}' set empty_world={empty_world}", player.name));
+                }
+                self.broadcast_policy_update("World Settings", msg);
+                self.send_server_chat(src, msg.to_owned());
+                true
+            }
+            "pvp" | "ff" => {
+                if !require_admin(self) {
+                    return true;
+                }
+                let Some(arg) = args.first().and_then(|s| parse_bool_arg(s)) else {
+                    self.send_server_chat(src, "Usage: /pvp <on|off>.".to_owned());
+                    return true;
+                };
+                self.cfg.friendly_fire = arg;
+                let msg = if arg {
+                    "PvP (Friendly Fire) ENABLED by admin."
+                } else {
+                    "PvP (Friendly Fire) DISABLED by admin."
+                };
+                if let Ok(mut guard) = self.shared.lock() {
+                    guard.push_log(format!("[policy] admin '{}' set friendly_fire={arg}", player.name));
+                }
+                self.broadcast_policy_update("Server Rules", msg);
+                self.send_server_chat(src, msg.to_owned());
+                true
+            }
+            "fairplay" => {
+                if !require_admin(self) {
+                    return true;
+                }
+                let Some(arg) = args.first().and_then(|s| parse_bool_arg(s)) else {
+                    self.send_server_chat(src, "Usage: /fairplay <on|off>.".to_owned());
+                    return true;
+                };
+                self.cfg.fair_play_no_godmode = arg;
+                let msg = if arg {
+                    "Fair Play (No God Mode) ENABLED by admin."
+                } else {
+                    "Fair Play (No God Mode) DISABLED by admin."
+                };
+                if let Ok(mut guard) = self.shared.lock() {
+                    guard.push_log(format!(
+                        "[policy] admin '{}' set fair_play_no_godmode={arg}",
+                        player.name
+                    ));
+                }
+                self.broadcast_policy_update("Server Rules", msg);
+                self.send_server_chat(src, msg.to_owned());
+                true
+            }
+            "trainer" => {
+                if !require_admin(self) {
+                    return true;
+                }
+                let Some(policy) = args.first().and_then(|s| TrainerMenuPolicy::parse(s)) else {
+                    self.send_server_chat(
+                        src,
+                        "Usage: /trainer <everyone|admins|off>.".to_owned(),
+                    );
+                    return true;
+                };
+                self.cfg.set_trainer_menu_policy(policy);
+                let msg = format!(
+                    "Server trainer menu policy set to '{}'.",
+                    policy.as_str()
+                );
+                if let Ok(mut guard) = self.shared.lock() {
+                    guard.push_log(format!(
+                        "[policy] admin '{}' set allow_trainer_menu={}",
+                        player.name,
+                        policy.as_str()
+                    ));
+                }
+                self.broadcast_policy_update("Trainer Policy", &msg);
+                self.send_server_chat(src, msg);
+                true
+            }
+            "kick" => {
+                if !require_admin(self) {
+                    return true;
+                }
+                let Some(target) = args.first() else {
+                    self.send_server_chat(src, "Usage: /kick <id|name|uid> [reason].".to_owned());
+                    return true;
+                };
+                let reason = if args.len() > 1 {
+                    args[1..].join(" ")
+                } else {
+                    format!("Kicked by {}", player.name)
+                };
+                let target_id = self
+                    .shared
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.find_player_id_by_uid_or_name(target));
+                if let Some(pid) = target_id {
+                    self.disconnect_player(pid, &reason, false);
+                    self.send_server_chat(src, format!("Kicked player #{pid}."));
+                } else {
+                    self.send_server_chat(src, format!("Player '{target}' not found."));
+                }
+                true
+            }
+            "ban" => {
+                if !require_admin(self) {
+                    return true;
+                }
+                let Some(target) = args.first() else {
+                    self.send_server_chat(src, "Usage: /ban <id|name|uid> [reason].".to_owned());
+                    return true;
+                };
+                let reason = if args.len() > 1 {
+                    args[1..].join(" ")
+                } else {
+                    format!("Banned by {}", player.name)
+                };
+                let dummy_stop = AtomicBool::new(false);
+                self.handle_console_command(
+                    ConsoleCommand::Ban {
+                        target_uid_or_id: target.clone(),
+                        reason,
+                    },
+                    &dummy_stop,
+                );
+                self.send_server_chat(src, format!("Banned '{target}'."));
+                true
+            }
+            "op" => {
+                if !require_admin(self) {
+                    return true;
+                }
+                let Some(target) = args.first() else {
+                    self.send_server_chat(src, "Usage: /op <id|name|uid>.".to_owned());
+                    return true;
+                };
+                let dummy_stop = AtomicBool::new(false);
+                self.handle_console_command(
+                    ConsoleCommand::Op {
+                        target_uid_or_id: target.clone(),
+                    },
+                    &dummy_stop,
+                );
+                self.send_server_chat(src, format!("Granted admin role to '{target}'."));
+                true
+            }
+            "deop" => {
+                if !require_admin(self) {
+                    return true;
+                }
+                let Some(target) = args.first() else {
+                    self.send_server_chat(src, "Usage: /deop <id|name|uid>.".to_owned());
+                    return true;
+                };
+                let dummy_stop = AtomicBool::new(false);
+                self.handle_console_command(
+                    ConsoleCommand::Deop {
+                        target_uid_or_id: target.clone(),
+                    },
+                    &dummy_stop,
+                );
+                self.send_server_chat(src, format!("Revoked admin role from '{target}'."));
+                true
+            }
+            _ => false,
         }
     }
 
@@ -658,16 +1336,15 @@ impl ServerLoopCtx {
                     hour,
                     minute,
                 } => {
-                    let pkt = CoopEvent {
-                        peer_id: 0,
-                        kind: CoopEventKind::ServerWorldState {
-                            weather_idx,
-                            hour,
-                            minute,
-                        },
+                    if let Ok(mut guard) = self.shared.lock() {
+                        guard.world.weather_idx = weather_idx;
+                        guard.world.hour = hour;
+                        guard.world.minute = minute;
                     }
-                    .encode();
-                    self.send_to_target_critical(0, &pkt);
+                    if hour >= 0 {
+                        self.clock_accum_secs = 0.0;
+                    }
+                    self.broadcast_world_state(0, true);
                 }
                 ServerAction::Kick { target_id, reason } => {
                     self.disconnect_player(target_id, &reason, false);
@@ -1144,17 +1821,8 @@ impl ServerLoopCtx {
             self.send_server_chat(src, prompt.to_owned());
         }
 
-        if world_state.weather_idx >= 0 || world_state.hour >= 0 || world_state.minute >= 0 {
-            let ws_pkt = CoopEvent {
-                peer_id: 0,
-                kind: CoopEventKind::ServerWorldState {
-                    weather_idx: world_state.weather_idx,
-                    hour: world_state.hour,
-                    minute: world_state.minute,
-                },
-            }
-            .encode();
-            self.send_critical(src, &ws_pkt);
+        if world_state.is_configured() {
+            self.send_world_state_to_addr(src, assigned_id, world_state, true);
         }
 
         // Introduce currently connected players & unicast their cached StateBags directly to the newcomer!
@@ -1289,8 +1957,16 @@ impl ServerLoopCtx {
                 let mut fire_move: Option<LivePlayer> = None;
                 let mut fire_veh: Option<(LivePlayer, u64)> = None;
                 let mut fire_death: Option<LivePlayer> = None;
+                let mut live_world_sync: Option<(u32, bool)> = None;
+                let is_authority =
+                    self.world_sync_authority_id != 0 && player_id == self.world_sync_authority_id;
                 {
                     let mut guard = self.shared.lock().expect("shared mutex");
+                    let cur_world = guard.world;
+                    let mut next_world = cur_world;
+                    let mut world_changed = false;
+                    let mut clock_jumped = false;
+                    let mut actor_name = String::new();
                     if let Some(p) = guard.players.get_mut(&player_id) {
                         let was_in_veh = p.in_vehicle;
                         let was_dead = p.dead;
@@ -1302,6 +1978,8 @@ impl ServerLoopCtx {
                         if !p.authenticated {
                             return;
                         }
+                        let is_admin =
+                            p.is_admin() || self.cfg.is_configured_admin(&p.uid, &p.name);
                         p.pos = st.pos;
                         p.heading = st.heading_deg;
                         if st.ped_model != 0 {
@@ -1314,6 +1992,78 @@ impl ServerLoopCtx {
                             p.name = st.name.trim().to_owned();
                         }
                         p.last_state = Some(st.clone());
+
+                        // `v4.3.2`: Track live weather/clock on authenticated Admins (and initial seed
+                        // from the first non-zero Admin/Authority gameplay packet) so in-game trainer
+                        // weather/time changes broadcast immediately to all connected players!
+                        let valid_weather = (0..=32).contains(&st.weather_id);
+                        let valid_clock = st.hour < 24 && st.minute < 60;
+                        let non_default_world =
+                            !(st.weather_id == 0 && st.hour == 0 && st.minute == 0);
+                        if !cur_world.is_configured()
+                            && (is_admin || is_authority)
+                            && valid_weather
+                            && valid_clock
+                            && non_default_world
+                        {
+                            next_world.weather_idx = st.weather_id as i16;
+                            next_world.hour = st.hour as i8;
+                            next_world.minute = st.minute as i8;
+                            next_world.snow_active = matches!(st.weather_id, 10..=13);
+                            next_world.rain_level = match st.weather_id {
+                                6 => 0.65,
+                                7 => 0.95,
+                                _ => 0.0,
+                            };
+                            world_changed = true;
+                            clock_jumped = true;
+                            actor_name = p.name.clone();
+                        } else if is_admin {
+                            if valid_weather
+                                && let Some(prev_w) = p.last_observed_weather
+                                && st.weather_id != prev_w
+                                && st.weather_id as i16 != cur_world.weather_idx
+                            {
+                                next_world.weather_idx = st.weather_id as i16;
+                                next_world.snow_active = matches!(st.weather_id, 10..=13);
+                                next_world.rain_level = match st.weather_id {
+                                    6 => 0.65,
+                                    7 => 0.95,
+                                    _ => 0.0,
+                                };
+                                world_changed = true;
+                                actor_name = p.name.clone();
+                            }
+                            if valid_clock
+                                && let Some((prev_h, prev_m)) = p.last_observed_clock
+                                && (st.hour, st.minute) != (prev_h, prev_m)
+                            {
+                                let prev_tot = i32::from(prev_h) * 60 + i32::from(prev_m);
+                                let cur_tot = i32::from(st.hour) * 60 + i32::from(st.minute);
+                                let fwd_delta = (cur_tot + 1440 - prev_tot) % 1440;
+                                let world_delta = if cur_world.hour >= 0 {
+                                    let w_tot = i32::from(cur_world.hour.clamp(0, 23)) * 60
+                                        + i32::from(cur_world.minute.max(0).min(59));
+                                    let d = (cur_tot - w_tot).abs();
+                                    d.min(1440 - d)
+                                } else {
+                                    999
+                                };
+                                if fwd_delta > 15 && world_delta > 15 {
+                                    next_world.hour = st.hour as i8;
+                                    next_world.minute = st.minute as i8;
+                                    world_changed = true;
+                                    clock_jumped = true;
+                                    actor_name = p.name.clone();
+                                }
+                            }
+                        }
+                        if valid_weather {
+                            p.last_observed_weather = Some(st.weather_id);
+                        }
+                        if valid_clock {
+                            p.last_observed_clock = Some((st.hour, st.minute));
+                        }
 
                         let dx = p.pos[0] - p.last_move_emit_pos[0];
                         let dy = p.pos[1] - p.last_move_emit_pos[1];
@@ -1333,6 +2083,17 @@ impl ServerLoopCtx {
                             fire_death = Some(p.clone());
                         }
                     }
+                    if world_changed {
+                        guard.world = next_world;
+                        guard.push_log(format!(
+                            "[world] live state from '{actor_name}' synced: weather={} ({}), time={:02}:{:02}",
+                            next_world.weather_idx,
+                            weather_idx_to_name(next_world.weather_idx),
+                            next_world.hour.max(0),
+                            next_world.minute.max(0)
+                        ));
+                        live_world_sync = Some((player_id, clock_jumped));
+                    }
                 }
 
                 self.broadcast_state_aoi(
@@ -1342,6 +2103,12 @@ impl ServerLoopCtx {
                     &fwd_bytes,
                     now,
                 );
+                if let Some((exclude_id, reset_clk)) = live_world_sync {
+                    if reset_clk {
+                        self.clock_accum_secs = 0.0;
+                    }
+                    self.broadcast_world_state(exclude_id, true);
+                }
 
                 if let Some(p) = fire_move {
                     self.lua_rt.emit_player_move(&p);
@@ -1503,7 +2270,8 @@ impl ServerLoopCtx {
                         return;
                     }
                     let handled = self.lua_rt.dispatch_command(&player, cmd, &args);
-                    if !handled {
+                    if !handled && !self.handle_builtin_chat_command(&player, src, &cmd_lower, &args)
+                    {
                         self.send_server_chat(
                             src,
                             format!("Unknown command '/{cmd}'. Type /help for commands."),
@@ -1777,6 +2545,63 @@ impl ServerLoopCtx {
                             | StorySyncMsg::SeatedMissionOccupants { .. }
                     ) && !(is_admin || is_authority)
                     {
+                        return;
+                    }
+                    if let StorySyncMsg::WorldEnvSync {
+                        weather_id,
+                        hour,
+                        minute,
+                        snow_active,
+                        clock_paused,
+                        rain_level,
+                    } = sp.msg
+                    {
+                        let w_opt = if (0..=32).contains(&weather_id) {
+                            Some(weather_id as i16)
+                        } else {
+                            None
+                        };
+                        let clk_opt = if hour < 24 && minute < 60 {
+                            Some((hour as i8, minute as i8))
+                        } else {
+                            None
+                        };
+                        let rain = if rain_level.is_finite() {
+                            rain_level.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let updated_world = {
+                            let mut guard = self.shared.lock().expect("shared mutex");
+                            if let Some(w) = w_opt {
+                                guard.world.weather_idx = w;
+                            }
+                            if let Some((h, m)) = clk_opt {
+                                guard.world.hour = h;
+                                guard.world.minute = m;
+                            }
+                            guard.world.snow_active = snow_active;
+                            guard.world.clock_paused = clock_paused;
+                            guard.world.rain_level = rain;
+                            guard.world
+                        };
+                        if clk_opt.is_some() {
+                            self.clock_accum_secs = 0.0;
+                        }
+                        sp.peer_id = player_id;
+                        self.broadcast_except(player_id, &sp.encode());
+                        // Also push authoritative `ServerWorldState` (`peer_id=0`) so 32/64-slot
+                        // dedicated clients without a single host_peer_id apply it immediately!
+                        let ws_pkt = CoopEvent {
+                            peer_id: 0,
+                            kind: CoopEventKind::ServerWorldState {
+                                weather_idx: updated_world.weather_idx,
+                                hour: updated_world.hour,
+                                minute: updated_world.minute,
+                            },
+                        }
+                        .encode();
+                        self.broadcast_critical_except(player_id, &ws_pkt);
                         return;
                     }
                     sp.peer_id = player_id;
@@ -2078,6 +2903,75 @@ impl ServerLoopCtx {
                     let _ = self.sock.send_to(&notify, addr);
                 }
             }
+            ConsoleCommand::Weather(raw) => {
+                if let Some(idx) = weather_name_to_idx(&raw) {
+                    self.apply_global_world_update("console", 0, Some(idx), None, None, None, None);
+                    println!(
+                        "[weather] set server weather to {} ({idx})",
+                        weather_idx_to_name(idx)
+                    );
+                } else {
+                    eprintln!("[weather] unknown weather '{raw}'");
+                }
+            }
+            ConsoleCommand::Time { hour, minute } => {
+                let h = hour.min(23);
+                let m = minute.min(59);
+                self.apply_global_world_update(
+                    "console",
+                    0,
+                    None,
+                    Some((h as i8, m as i8)),
+                    None,
+                    None,
+                    None,
+                );
+                println!("[time] set server time to {h:02}:{m:02}");
+            }
+            ConsoleCommand::ClockPaused(paused) => {
+                self.apply_global_world_update("console", 0, None, None, None, Some(paused), None);
+                println!(
+                    "[time] server clock {}",
+                    if paused { "paused" } else { "resumed" }
+                );
+            }
+            ConsoleCommand::Traffic { empty_world } => {
+                self.cfg.empty_world = empty_world;
+                self.world_policy_dirty = true;
+                let msg = if empty_world {
+                    "World traffic & crowds set to EMPTY WORLD."
+                } else {
+                    "World traffic & crowds set to NORMAL."
+                };
+                self.broadcast_policy_update("World Settings", msg);
+                println!("[traffic] {msg}");
+            }
+            ConsoleCommand::Pvp(enabled) => {
+                self.cfg.friendly_fire = enabled;
+                let msg = if enabled {
+                    "PvP (Friendly Fire) ENABLED."
+                } else {
+                    "PvP (Friendly Fire) DISABLED."
+                };
+                self.broadcast_policy_update("Server Rules", msg);
+                println!("[pvp] {msg}");
+            }
+            ConsoleCommand::FairPlay(enabled) => {
+                self.cfg.fair_play_no_godmode = enabled;
+                let msg = if enabled {
+                    "Fair Play (No God Mode) ENABLED."
+                } else {
+                    "Fair Play (No God Mode) DISABLED."
+                };
+                self.broadcast_policy_update("Server Rules", msg);
+                println!("[fairplay] {msg}");
+            }
+            ConsoleCommand::Trainer(policy) => {
+                self.cfg.set_trainer_menu_policy(policy);
+                let msg = format!("Server trainer menu policy set to '{}'.", policy.as_str());
+                self.broadcast_policy_update("Trainer Policy", &msg);
+                println!("[trainer] {msg}");
+            }
             ConsoleCommand::Reload => match self.lua_rt.reload() {
                 Ok(res) => {
                     println!("[reload] reloaded {} Lua resource(s).", res.len());
@@ -2121,6 +3015,8 @@ fn run_server_loop(
     let server_id = cfg.effective_server_id();
     let heartbeat_interval = Duration::from_secs(cfg.heartbeat_secs);
     let autosave_interval = Duration::from_secs(cfg.autosave_secs);
+    let world_sync_interval = Duration::from_secs(cfg.world_sync_interval_secs.clamp(3, 120));
+    let initial_empty_world = cfg.empty_world;
 
     let resolved_master_relays =
         spawn_master_relay_resolver(cfg.master_relays.clone(), Arc::clone(&stop));
@@ -2136,6 +3032,9 @@ fn run_server_loop(
         addr_to_id: HashMap::new(),
         next_peer_id: 1,
         chat_seq: 0,
+        story_seq: 0,
+        clock_accum_secs: 0.0,
+        world_policy_dirty: initial_empty_world,
         world_sync_authority_id: 0,
         active_tag_active: false,
         active_tag_it_peer_id: 0,
@@ -2150,6 +3049,7 @@ fn run_server_loop(
     let mut last_autosave = Instant::now();
     let mut last_tick = Instant::now();
     let mut last_timeout_check = Instant::now();
+    let mut last_world_sync = Instant::now();
     let mut buf = [0u8; MAX_UDP_PAYLOAD + 64];
 
     while !stop.load(Ordering::Relaxed) {
@@ -2180,8 +3080,23 @@ fn run_server_loop(
         if now.duration_since(last_tick) >= Duration::from_secs(1) {
             let dt = now.duration_since(last_tick).as_secs_f64();
             last_tick = now;
+            ctx.clock_accum_secs += dt;
+            let mut mins_to_advance = 0u32;
+            while ctx.clock_accum_secs >= 2.0 {
+                ctx.clock_accum_secs -= 2.0;
+                mins_to_advance = mins_to_advance.saturating_add(1);
+            }
+            if mins_to_advance > 0
+                && let Ok(mut guard) = ctx.shared.lock()
+            {
+                guard.world.advance_minutes(mins_to_advance);
+            }
             ctx.lua_rt.emit_tick(dt);
             ctx.drain_actions();
+        }
+        if now.duration_since(last_world_sync) >= world_sync_interval {
+            last_world_sync = now;
+            ctx.broadcast_world_state(0, false);
         }
         if now.duration_since(last_timeout_check) >= Duration::from_secs(2) {
             last_timeout_check = now;
@@ -3583,6 +4498,334 @@ mod tests {
         c_guest.send_to(&veh_bag, addr).unwrap();
         let (n, _) = c_auth.recv_from(&mut buf).expect("VehicleAppearance must relay");
         assert_eq!(StateBagPacket::peek_veh_type_icon(&buf[..n]), VEH_TYPE_ICON_PLANE);
+
+        srv.stop();
+    }
+
+    #[test]
+    fn v432_weather_time_sync_late_joiner_admin_global_settings_and_trainer_policy() {
+        use menyoo_mp_proto::{SERVER_FLAG_ADMIN_TRAINER, SERVER_FLAG_DISALLOW_TRAINER};
+
+        // 0. Console parser coverage for new weather/time/global settings commands.
+        assert!(matches!(
+            parse_console_command("weather thunder"),
+            Some(ConsoleCommand::Weather(ref w)) if w == "thunder"
+        ));
+        assert!(matches!(
+            parse_console_command("time 22:15"),
+            Some(ConsoleCommand::Time { hour: 22, minute: 15 })
+        ));
+        assert!(matches!(
+            parse_console_command("time 9 30"),
+            Some(ConsoleCommand::Time { hour: 9, minute: 30 })
+        ));
+        assert!(matches!(
+            parse_console_command("traffic empty"),
+            Some(ConsoleCommand::Traffic { empty_world: true })
+        ));
+        assert!(matches!(
+            parse_console_command("pvp on"),
+            Some(ConsoleCommand::Pvp(true))
+        ));
+        assert!(matches!(
+            parse_console_command("trainer admins"),
+            Some(ConsoleCommand::Trainer(TrainerMenuPolicy::Admins))
+        ));
+
+        let mut cfg = ServerConfig::default();
+        cfg.bind_addr = "127.0.0.1:0".into();
+        cfg.max_players = 16;
+        cfg.public = false;
+        cfg.master_relays.clear();
+        cfg.db_path = ":memory:".into();
+        cfg.resources_dir = "nonexistent_v432_resources".into();
+        cfg.admins = vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()];
+        cfg.default_weather = "clear".into();
+        cfg.default_hour = 12;
+        cfg.default_minute = 30;
+        cfg.clock_paused = true;
+        cfg.allow_trainer_menu = Some("everyone".into());
+
+        let srv = DedicatedServerHandle::spawn(cfg).expect("spawn v432 server");
+        let addr = srv.local_addr();
+
+        let drain = |sock: &UdpSocket| {
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(25)));
+            let mut b = [0u8; MAX_UDP_PAYLOAD + 64];
+            while sock.recv_from(&mut b).is_ok() {}
+        };
+        let auth_with_flags = |sock: &UdpSocket, uid: &str, name: &str| -> (u32, u8, Option<(i16, i8, i8)>) {
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+            let req = DedicatedAuthRequest {
+                peer_id: 0,
+                pass_hash64: 0,
+                platform: PlatformTag::PcWindows,
+                player_uid: uid.into(),
+                display_name: name.into(),
+            }
+            .encode();
+            sock.send_to(&req, addr).unwrap();
+            let mut b = [0u8; MAX_UDP_PAYLOAD + 64];
+            let mut pid = 0u32;
+            let mut flags = 0u8;
+            let mut got_world: Option<(i16, i8, i8)> = None;
+            let dl = Instant::now() + Duration::from_millis(600);
+            while Instant::now() < dl && (pid == 0 || got_world.is_none()) {
+                match sock.recv_from(&mut b) {
+                    Ok((n, _)) => {
+                        if b[0..4] == DEDICATED_AUTH_MAGIC
+                            && let Some(rep) = DedicatedAuthReply::decode(&b[..n])
+                            && rep.accepted
+                        {
+                            pid = rep.assigned_peer_id;
+                            flags = DedicatedAuthReply::peek_server_flags(&b[..n]);
+                        } else if let Some(CoopEvent {
+                            peer_id: 0,
+                            kind:
+                                CoopEventKind::ServerWorldState {
+                                    weather_idx,
+                                    hour,
+                                    minute,
+                                },
+                        }) = CoopEvent::decode(&b[..n])
+                        {
+                            got_world = Some((weather_idx, hour, minute));
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            (pid, flags, got_world)
+        };
+
+        // 1. Initial players immediately receive server.toml default_weather + default_hour/minute!
+        let c_admin = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let c_guest = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (id_admin, f_admin, w_admin) = auth_with_flags(
+            &c_admin,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ServerOwner",
+        );
+        let (id_guest, f_guest, w_guest) = auth_with_flags(
+            &c_guest,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "RegularPlayer",
+        );
+        assert_eq!(id_admin, 1);
+        assert_eq!(id_guest, 2);
+        assert_eq!(f_admin & SERVER_FLAG_DISALLOW_TRAINER, 0);
+        assert_eq!(f_guest & SERVER_FLAG_DISALLOW_TRAINER, 0);
+        assert_eq!(w_admin, Some((1, 12, 30)));
+        assert_eq!(w_guest, Some((1, 12, 30)));
+        std::thread::sleep(Duration::from_millis(30));
+        drain(&c_admin);
+        drain(&c_guest);
+
+        let send_chat = |sock: &UdpSocket, pid: u32, name: &str, text: &str, seq: u16| {
+            let pkt = ChatPacket {
+                sender_peer_id: pid,
+                platform: PlatformTag::PcWindows,
+                flags: 0,
+                seq,
+                name: name.into(),
+                text: text.into(),
+            };
+            sock.send_to(&pkt.encode(), addr).unwrap();
+        };
+
+        // 2. Non-admin trying `/weather thunder` MUST be rejected (no ServerWorldState broadcast)!
+        send_chat(&c_guest, id_guest, "RegularPlayer", "/weather thunder", 1);
+        let mut buf = [0u8; MAX_UDP_PAYLOAD + 64];
+        let _ = c_admin.set_read_timeout(Some(Duration::from_millis(90)));
+        let mut admin_saw_bad_ws = false;
+        while let Ok((n, _)) = c_admin.recv_from(&mut buf) {
+            if let Some(CoopEvent {
+                kind: CoopEventKind::ServerWorldState { .. },
+                ..
+            }) = CoopEvent::decode(&buf[..n])
+            {
+                admin_saw_bad_ws = true;
+            }
+        }
+        assert!(!admin_saw_bad_ws, "non-admin /weather must be rejected");
+        drain(&c_guest);
+
+        // 3. Admin `/weather thunder` & `/time 22:15` immediately broadcast ServerWorldState to all!
+        send_chat(&c_admin, id_admin, "ServerOwner", "/weather thunder", 1);
+        send_chat(&c_admin, id_admin, "ServerOwner", "/time 22:15", 2);
+        let _ = c_guest.set_read_timeout(Some(Duration::from_millis(300)));
+        let mut guest_ws: Option<(i16, i8, i8)> = None;
+        let dl = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < dl {
+            match c_guest.recv_from(&mut buf) {
+                Ok((n, _)) => {
+                    if let Some(CoopEvent {
+                        peer_id: 0,
+                        kind:
+                            CoopEventKind::ServerWorldState {
+                                weather_idx,
+                                hour,
+                                minute,
+                            },
+                    }) = CoopEvent::decode(&buf[..n])
+                    {
+                        guest_ws = Some((weather_idx, hour, minute));
+                        if weather_idx == 7 && hour == 22 && minute == 15 {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        assert_eq!(
+            guest_ws,
+            Some((7, 22, 15)),
+            "admin /weather & /time must broadcast immediately to connected clients"
+        );
+
+        // 4. Late-joining client C3 IMMEDIATELY receives ServerWorldState(7, 22, 15) on join!
+        let c_late = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (_id_late, _f_late, w_late) = auth_with_flags(
+            &c_late,
+            "cccccccccccccccccccccccccccccccc",
+            "LateJoiner",
+        );
+        assert_eq!(
+            w_late,
+            Some((7, 22, 15)),
+            "late-joiner must immediately receive authoritative weather & clock"
+        );
+        drain(&c_admin);
+        drain(&c_guest);
+        drain(&c_late);
+
+        // 5. Admin live in-game trainer change via PKT_STATE (weather 7 -> 6 rain, time 22:15 -> 09:30)
+        // broadcasts immediately to peers; non-admin PKT_STATE weather change is ignored!
+        let admin_base = CoopStatePacket {
+            kind: PKT_STATE,
+            peer_id: id_admin,
+            name: "ServerOwner".into(),
+            pos: [10.0, 20.0, 5.0],
+            weather_id: 7,
+            hour: 22,
+            minute: 15,
+            ..CoopStatePacket::default()
+        };
+        c_admin.send_to(&admin_base.encode(), addr).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        drain(&c_guest);
+        drain(&c_late);
+
+        let guest_bad = CoopStatePacket {
+            kind: PKT_STATE,
+            peer_id: id_guest,
+            name: "RegularPlayer".into(),
+            pos: [12.0, 20.0, 5.0],
+            weather_id: 14,
+            hour: 3,
+            minute: 0,
+            ..CoopStatePacket::default()
+        };
+        c_guest.send_to(&guest_bad.encode(), addr).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = c_late.set_read_timeout(Some(Duration::from_millis(70)));
+        let mut late_saw_guest_ws = false;
+        while let Ok((n, _)) = c_late.recv_from(&mut buf) {
+            if let Some(CoopEvent {
+                kind: CoopEventKind::ServerWorldState { .. },
+                ..
+            }) = CoopEvent::decode(&buf[..n])
+            {
+                late_saw_guest_ws = true;
+            }
+        }
+        assert!(!late_saw_guest_ws, "non-admin PKT_STATE must never override server weather/time");
+
+        let admin_changed = CoopStatePacket {
+            kind: PKT_STATE,
+            peer_id: id_admin,
+            name: "ServerOwner".into(),
+            pos: [11.0, 20.0, 5.0],
+            weather_id: 6,
+            hour: 9,
+            minute: 30,
+            ..CoopStatePacket::default()
+        };
+        c_admin.send_to(&admin_changed.encode(), addr).unwrap();
+        let _ = c_late.set_read_timeout(Some(Duration::from_millis(300)));
+        let mut live_ws: Option<(i16, i8, i8)> = None;
+        let dl2 = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < dl2 {
+            match c_late.recv_from(&mut buf) {
+                Ok((n, _)) => {
+                    if let Some(CoopEvent {
+                        peer_id: 0,
+                        kind:
+                            CoopEventKind::ServerWorldState {
+                                weather_idx,
+                                hour,
+                                minute,
+                            },
+                    }) = CoopEvent::decode(&buf[..n])
+                    {
+                        live_ws = Some((weather_idx, hour, minute));
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        assert_eq!(
+            live_ws,
+            Some((6, 9, 30)),
+            "admin live PKT_STATE weather/clock change must broadcast immediately"
+        );
+
+        // 6. Admin global settings: `/pvp on`, `/traffic empty`, `/trainer admins` update policy live!
+        drain(&c_guest);
+        send_chat(&c_admin, id_admin, "ServerOwner", "/pvp on", 3);
+        send_chat(&c_admin, id_admin, "ServerOwner", "/traffic empty", 4);
+        send_chat(&c_admin, id_admin, "ServerOwner", "/trainer admins", 5);
+        std::thread::sleep(Duration::from_millis(60));
+        drain(&c_guest);
+
+        // Send fresh authority state -> must carry FLAG_FRIENDLY_FIRE | FLAG_WORLD_POLICY_AUTH | FLAG_EMPTY_WORLD!
+        c_admin.send_to(&admin_changed.encode(), addr).unwrap();
+        let _ = c_guest.set_read_timeout(Some(Duration::from_millis(300)));
+        let mut saw_policy_flags = None;
+        let dl3 = Instant::now() + Duration::from_millis(450);
+        while Instant::now() < dl3 {
+            match c_guest.recv_from(&mut buf) {
+                Ok((n, _)) => {
+                    if let Some(st) = CoopStatePacket::decode(&buf[..n])
+                        && st.peer_id == id_admin
+                    {
+                        saw_policy_flags = Some(st.flags);
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let pf = saw_policy_flags.expect("guest must see authority state with updated policy flags");
+        assert_ne!(pf & FLAG_FRIENDLY_FIRE, 0, "admin /pvp on must stamp FLAG_FRIENDLY_FIRE");
+        assert_ne!(pf & FLAG_WORLD_POLICY_AUTH, 0, "admin /traffic empty must stamp FLAG_WORLD_POLICY_AUTH");
+        assert_ne!(pf & FLAG_EMPTY_WORLD, 0, "admin /traffic empty must stamp FLAG_EMPTY_WORLD");
+
+        // New joiner C4 receives updated trainer=admins policy flags + latest live weather (6, 9, 30)!
+        let c_fourth = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (_id4, f4, w4) = auth_with_flags(
+            &c_fourth,
+            "dddddddddddddddddddddddddddddddd",
+            "FourthPlayer",
+        );
+        assert_eq!(
+            f4 & (SERVER_FLAG_DISALLOW_TRAINER | SERVER_FLAG_ADMIN_TRAINER),
+            SERVER_FLAG_DISALLOW_TRAINER | SERVER_FLAG_ADMIN_TRAINER,
+            "admin /trainer admins must update DedicatedAuthReply policy flags"
+        );
+        assert_eq!(w4, Some((6, 9, 30)));
 
         srv.stop();
     }

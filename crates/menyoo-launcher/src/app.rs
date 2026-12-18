@@ -9,17 +9,19 @@ use egui::{
 };
 
 use crate::config_gen::{
-    generate_server_toml, is_console_pe_binary, launch_join_server, parse_direct_connect,
-    resolve_server_toml_path, server_entry_from_direct, stage_join_running_game,
+    DetectedRunnerCandidate, UidSyncOutcome, auto_detect_runner_candidates, generate_server_toml,
+    is_console_pe_binary, is_desktop_launcher_root, launch_join_server, parse_direct_connect,
+    resolve_best_runner_exe_from_path, resolve_server_toml_path, server_entry_from_direct,
+    stage_join_running_game, sync_unified_player_uid,
 };
 use crate::host_proc::HostProcessManager;
 use crate::master_client::MasterQueryClient;
 use crate::model::{
     CharacterPreset, DllInstallMode, FriendEntry, LAUNCHER_VERSION, LauncherProfile,
     OFFICIAL_EU_CENTRAL_RELAY, OFFICIAL_SA_EAST_RELAY, OFFICIAL_US_WEST_RELAY, RelayStatus,
-    ServerEntry, ServerFilter,
-    compute_filter_counts, demo_servers, display_player_uid, filter_servers, generate_player_uid,
-    load_profile, resolve_profile_path, sanitize_display_name, save_profile,
+    ServerEntry, ServerFilter, compute_filter_counts, demo_servers, display_player_uid,
+    filter_servers, generate_player_uid, load_profile, normalize_trainer_menu_policy,
+    resolve_profile_path, sanitize_display_name, save_profile,
 };
 use crate::png_encode::write_rgba_png;
 use crate::theme::{
@@ -105,6 +107,8 @@ pub struct MenyooLauncherApp {
     new_char_hash: String,
     new_char_notes: String,
     new_custom_relay: String,
+    detected_runners: Vec<DetectedRunnerCandidate>,
+    uid_sync_status: String,
 
     // Dedicated server host manager state
     host_proc: HostProcessManager,
@@ -204,6 +208,23 @@ impl MenyooLauncherApp {
             UpdateCheckStatus::Idle
         };
 
+        let mut uid_sync_status = String::new();
+        if capture_demo_path.is_none() && !profile.runner_exe_path.trim().is_empty() {
+            match sync_unified_player_uid(&mut profile, true) {
+                Ok(Some((UidSyncOutcome::ImportedFromTrainer, ini_path))) => {
+                    let _ = save_profile(&profile_path, &profile);
+                    uid_sync_status = format!("Adopted Trainer UID from {}", ini_path.display());
+                }
+                Ok(Some((UidSyncOutcome::ExportedToTrainer, ini_path))) => {
+                    uid_sync_status = format!("Synced Launcher UID to {}", ini_path.display());
+                }
+                Ok(Some((UidSyncOutcome::AlreadySynced, ini_path))) => {
+                    uid_sync_status = format!("Synced with {}", ini_path.display());
+                }
+                Ok(None) | Err(_) => {}
+            }
+        }
+
         let last_saved_profile = profile.clone();
         Self {
             tab: LauncherTab::Servers,
@@ -229,6 +250,8 @@ impl MenyooLauncherApp {
             new_char_hash: String::new(),
             new_char_notes: String::new(),
             new_custom_relay: String::new(),
+            detected_runners: Vec::new(),
+            uid_sync_status,
             host_proc: HostProcessManager::new(),
             show_host_password: false,
             show_player_uid: false,
@@ -250,6 +273,80 @@ impl MenyooLauncherApp {
             level,
             expires_at: Instant::now() + Duration::from_secs(5),
         });
+    }
+
+    fn sync_uid_with_trainer(&mut self, prefer_trainer_ini: bool, notify: bool) {
+        match sync_unified_player_uid(&mut self.profile, prefer_trainer_ini) {
+            Ok(Some((UidSyncOutcome::ImportedFromTrainer, ini_path))) => {
+                self.uid_sync_status = format!("Adopted Trainer UID from {}", ini_path.display());
+                self.persist_profile(true);
+                if notify {
+                    self.set_toast(
+                        ToastLevel::Success,
+                        "Adopted your existing Trainer Player UID so admin & account data stay unified.",
+                    );
+                }
+            }
+            Ok(Some((UidSyncOutcome::ExportedToTrainer, ini_path))) => {
+                self.uid_sync_status = format!("Synced Launcher UID to {}", ini_path.display());
+                if notify {
+                    self.set_toast(
+                        ToastLevel::Success,
+                        "Saved your Player UID into menyooStuff/menyooConfig.ini.",
+                    );
+                }
+            }
+            Ok(Some((UidSyncOutcome::AlreadySynced, ini_path))) => {
+                self.uid_sync_status = format!("Synced with {}", ini_path.display());
+                if notify {
+                    self.set_toast(
+                        ToastLevel::Info,
+                        "Launcher and Trainer already share the exact same Player UID.",
+                    );
+                }
+            }
+            Ok(None) => {
+                if notify {
+                    self.set_toast(
+                        ToastLevel::Info,
+                        "Set your DirectX 12 runner executable in Settings first to sync with menyooConfig.ini.",
+                    );
+                }
+            }
+            Err(e) => {
+                if notify {
+                    self.set_toast(ToastLevel::Error, format!("UID sync failed: {e}"));
+                }
+            }
+        }
+    }
+
+    fn apply_runner_exe_selection(&mut self, raw_path: PathBuf) {
+        let mut chosen = raw_path.clone();
+        let mut drilled_down = false;
+        if let Some(resolved) = resolve_best_runner_exe_from_path(&raw_path)
+            && resolved.exe_path != raw_path
+        {
+            chosen = resolved.exe_path;
+            drilled_down = true;
+        }
+        self.profile.runner_exe_path = chosen.display().to_string();
+        self.sync_uid_with_trainer(true, false);
+        self.persist_profile(true);
+        if drilled_down {
+            self.set_toast(
+                ToastLevel::Success,
+                format!(
+                    "Detected desktop launcher root — switched directly to engine executable: {}",
+                    chosen.display()
+                ),
+            );
+        } else {
+            self.set_toast(
+                ToastLevel::Success,
+                format!("Runner executable set to {}", chosen.display()),
+            );
+        }
     }
 
     fn persist_profile(&mut self, silent: bool) {
@@ -1519,10 +1616,28 @@ impl MenyooLauncherApp {
                         }
                         if ui.small_button("Regenerate").clicked() {
                             self.profile.player_uid = generate_player_uid();
+                            self.sync_uid_with_trainer(false, false);
                             self.persist_profile(false);
+                        }
+                        if ui
+                            .small_button("Sync with Trainer")
+                            .on_hover_text("Unify your Player UID with menyooStuff/menyooConfig.ini so Dedicated Server admin permissions & SQLite accounts match in both the Launcher and Trainer.")
+                            .clicked()
+                        {
+                            self.sync_uid_with_trainer(true, true);
                         }
                     });
                     ui.end_row();
+
+                    if !self.uid_sync_status.is_empty() {
+                        ui.label(RichText::new("Trainer UID Sync").color(TEXT_SECONDARY));
+                        ui.label(
+                            RichText::new(&self.uid_sync_status)
+                                .color(STATUS_GREEN)
+                                .size(11.5),
+                        );
+                        ui.end_row();
+                    }
 
                     ui.label(RichText::new("Profile File").color(TEXT_SECONDARY));
                     ui.label(
@@ -1536,6 +1651,7 @@ impl MenyooLauncherApp {
 
             ui.add_space(14.0);
             if theme::accent_button(ui, "Save Profile", Vec2::new(130.0, 32.0)).clicked() {
+                self.sync_uid_with_trainer(false, false);
                 self.persist_profile(false);
             }
         });
@@ -1782,6 +1898,23 @@ impl MenyooLauncherApp {
                                         );
                                         ui.end_row();
 
+                                        ui.label("Trainer Menu");
+                                        ui.horizontal(|ui| {
+                                            let cur = normalize_trainer_menu_policy(
+                                                &hc.allow_trainer_menu,
+                                            );
+                                            for (val, lbl) in [
+                                                ("everyone", "Everyone"),
+                                                ("admins", "Admins Only"),
+                                                ("off", "Disabled"),
+                                            ] {
+                                                if ui.selectable_label(cur == val, lbl).clicked() {
+                                                    hc.allow_trainer_menu = val.to_owned();
+                                                }
+                                            }
+                                        });
+                                        ui.end_row();
+
                                         ui.label("Admins (opt)");
                                         ui.add(
                                             TextEdit::singleline(&mut hc.admins)
@@ -2014,6 +2147,9 @@ impl MenyooLauncherApp {
                 );
                 ui.add_space(10.0);
 
+                let mut pending_pick: Option<PathBuf> = None;
+                let mut run_auto_detect = false;
+
                 egui::Grid::new("settings_runner_grid")
                     .num_columns(2)
                     .spacing([14.0, 10.0])
@@ -2022,13 +2158,19 @@ impl MenyooLauncherApp {
                         ui.horizontal(|ui| {
                             ui.add(
                                 TextEdit::singleline(&mut self.profile.runner_exe_path)
-                                    .hint_text("Select your PC DirectX 12 runner or launcher .exe")
-                                    .desired_width(340.0),
+                                    .hint_text("Select your PC DirectX 12 runner or engine .exe")
+                                    .desired_width(300.0),
                             );
                             if ui.button("Browse...").clicked()
                                 && let Some(picked) = browse_for_runner_exe()
                             {
-                                self.profile.runner_exe_path = picked;
+                                pending_pick = Some(PathBuf::from(picked));
+                            }
+                            if theme::secondary_button(ui, "Auto-Detect", Vec2::new(92.0, 24.0))
+                                .on_hover_text("Automatically scan for PC DirectX 12 runner & engine folders (drills through desktop launcher roots into engines\\*\\bin).")
+                                .clicked()
+                            {
+                                run_auto_detect = true;
                             }
                             let trimmed = self.profile.runner_exe_path.trim();
                             if trimmed.is_empty() {
@@ -2041,6 +2183,11 @@ impl MenyooLauncherApp {
                                 );
                             } else {
                                 let p = PathBuf::from(trimmed);
+                                let is_bare_launcher_root = p.is_file()
+                                    && p.parent().is_some_and(|dir| {
+                                        is_desktop_launcher_root(dir, &p)
+                                            && !dir.join("mods").is_dir()
+                                    });
                                 if !p.is_file() {
                                     theme::badge_pill(
                                         ui,
@@ -2053,6 +2200,14 @@ impl MenyooLauncherApp {
                                     theme::badge_pill(
                                         ui,
                                         "CONSOLE BIN",
+                                        STATUS_AMBER,
+                                        BADGE_PW_BG,
+                                        STATUS_AMBER,
+                                    );
+                                } else if is_bare_launcher_root {
+                                    theme::badge_pill(
+                                        ui,
+                                        "LAUNCHER ROOT",
                                         STATUS_AMBER,
                                         BADGE_PW_BG,
                                         STATUS_AMBER,
@@ -2070,10 +2225,100 @@ impl MenyooLauncherApp {
                         });
                         ui.end_row();
 
+                        let cur_trimmed = self.profile.runner_exe_path.trim();
+                        if !cur_trimmed.is_empty() {
+                            let cur_p = PathBuf::from(cur_trimmed);
+                            if cur_p.is_file()
+                                && cur_p.parent().is_some_and(|dir| {
+                                    is_desktop_launcher_root(dir, &cur_p)
+                                        && !dir.join("mods").is_dir()
+                                })
+                                && let Some(resolved) = resolve_best_runner_exe_from_path(&cur_p)
+                                && resolved.exe_path != cur_p
+                            {
+                                ui.label("");
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Inner engine detected: {}",
+                                            resolved.exe_path.display()
+                                        ))
+                                        .color(STATUS_AMBER)
+                                        .size(11.5),
+                                    );
+                                    if ui.small_button("Use Engine .exe").clicked() {
+                                        pending_pick = Some(resolved.exe_path);
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                        }
+
+                        if !self.detected_runners.is_empty() {
+                            ui.label("Detected Engines");
+                            ui.vertical(|ui| {
+                                for cand in &self.detected_runners {
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Use").clicked() {
+                                            pending_pick = Some(cand.exe_path.clone());
+                                        }
+                                        ui.label(
+                                            RichText::new(&cand.label)
+                                                .color(TEXT_PRIMARY)
+                                                .size(12.0),
+                                        );
+                                        if cand.has_agility_sdk {
+                                            theme::badge_pill(
+                                                ui,
+                                                "DX12",
+                                                STATUS_GREEN,
+                                                BADGE_PUBLIC_BG,
+                                                STATUS_GREEN,
+                                            );
+                                        }
+                                        if cand.has_menyoo_installed {
+                                            theme::badge_pill(
+                                                ui,
+                                                "MENYOO",
+                                                ACCENT,
+                                                ACCENT_SOFT_BG,
+                                                ACCENT,
+                                            );
+                                        }
+                                        if cand.has_trainer_uid {
+                                            theme::badge_pill(
+                                                ui,
+                                                "UID",
+                                                BADGE_LUA_FG,
+                                                BADGE_LUA_BG,
+                                                BADGE_LUA_FG,
+                                            );
+                                        }
+                                        if cand.is_mods_coex {
+                                            theme::badge_pill(
+                                                ui,
+                                                "MODS COEX",
+                                                STATUS_AMBER,
+                                                BADGE_PW_BG,
+                                                STATUS_AMBER,
+                                            );
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new(cand.exe_path.display().to_string())
+                                            .monospace()
+                                            .color(TEXT_MUTED)
+                                            .size(11.0),
+                                    );
+                                }
+                            });
+                            ui.end_row();
+                        }
+
                         ui.label("");
                         ui.label(
                             RichText::new(
-                                "Tip: pick your Windows PC DirectX 12 runner or GUI launcher .exe (not a console binary). You can also drop dxgi.dll + menyooStuff into your runner's bin folder and join from F7 -> Online in-game.",
+                                "Tip: click Auto-Detect to scan for your PC DirectX 12 engine folder automatically (it skips desktop launcher roots and console binaries). Picking a runner also unifies your Player UID with menyooStuff/menyooConfig.ini.",
                             )
                             .color(TEXT_MUTED)
                             .size(11.5),
@@ -2103,6 +2348,30 @@ impl MenyooLauncherApp {
                         });
                         ui.end_row();
                     });
+
+                if run_auto_detect {
+                    let found = auto_detect_runner_candidates(&self.profile.runner_exe_path);
+                    let count = found.len();
+                    self.detected_runners = found;
+                    if count == 0 {
+                        self.set_toast(
+                            ToastLevel::Info,
+                            "No PC DirectX 12 engine folder found automatically — use Browse... to pick your engine .exe.",
+                        );
+                    } else if count == 1 {
+                        pending_pick = Some(self.detected_runners[0].exe_path.clone());
+                    } else {
+                        self.set_toast(
+                            ToastLevel::Success,
+                            format!(
+                                "Found {count} PC DirectX 12 engine candidates — click Use on the one you want."
+                            ),
+                        );
+                    }
+                }
+                if let Some(pick) = pending_pick {
+                    self.apply_runner_exe_selection(pick);
+                }
             });
 
             ui.add_space(12.0);
@@ -2242,6 +2511,7 @@ impl MenyooLauncherApp {
 
             ui.add_space(12.0);
             if theme::accent_button(ui, "Save Settings", Vec2::new(140.0, 32.0)).clicked() {
+                self.sync_uid_with_trainer(true, false);
                 self.persist_profile(false);
             }
         });

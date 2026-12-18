@@ -10,7 +10,9 @@ pub mod lua_rt;
 pub mod net;
 pub mod state;
 
-pub use config::{DEFAULT_BIND_ADDR, DEFAULT_MASTER_RELAYS, SERVER_VERSION, ServerConfig};
+pub use config::{
+    DEFAULT_BIND_ADDR, DEFAULT_MASTER_RELAYS, SERVER_VERSION, ServerConfig, TrainerMenuPolicy,
+};
 pub use db::{InventoryItem, PlayerRecord, ServerDb, VehicleRecord};
 pub use lua_rt::LuaRuntime;
 pub use net::{
@@ -18,5 +20,5 @@ pub use net::{
 };
 pub use state::{
     LivePlayer, ResourceMeta, ServerAction, ServerShared, ServerWorldState, fallback_player_uid,
-    joaat_hash, parse_or_hash_model, weather_name_to_idx,
+    joaat_hash, parse_or_hash_model, weather_idx_to_name, weather_name_to_idx,
 };

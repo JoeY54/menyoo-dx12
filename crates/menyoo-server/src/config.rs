@@ -41,6 +41,46 @@ pub const DEFAULT_MASTER_RELAYS: &[&str] = &[
 ];
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Dedicated server trainer menu access policy (`allow_trainer_menu` in `server.toml`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrainerMenuPolicy {
+    /// All players may use client trainer menus (`SERVER_FLAG_DISALLOW_TRAINER` cleared).
+    Everyone,
+    /// Only authenticated server admins may use client trainer menus (`DISALLOW_TRAINER | ADMIN_TRAINER`).
+    Admins,
+    /// Client trainer menus are disabled for everyone (`DISALLOW_TRAINER` only).
+    Off,
+}
+
+impl TrainerMenuPolicy {
+    /// Parses a case-insensitive `allow_trainer_menu` value (`"everyone"`, `"admins"`, `"off"`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "everyone" | "all" | "on" | "true" | "enabled" => Some(Self::Everyone),
+            "admins" | "admin" | "admins_only" | "admin_only" => Some(Self::Admins),
+            "off" | "none" | "false" | "disabled" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Everyone => "everyone",
+            Self::Admins => "admins",
+            Self::Off => "off",
+        }
+    }
+}
+
+const fn default_unset_i8() -> i8 {
+    -1
+}
+
+const fn default_world_sync_interval_secs() -> u64 {
+    15
+}
+
 /// Full configuration loaded from `server.toml`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -97,6 +137,28 @@ pub struct ServerConfig {
     pub allow_trainer: bool,
     /// `v4.2.9`: Allow server admins to use trainer menus even when `allow_trainer = false` (default `true`).
     pub admin_trainer: bool,
+    /// `v4.3.2`: High-level trainer menu access policy (`"everyone"` | `"admins"` | `"off"`).
+    /// When set in `server.toml`, takes precedence over legacy `allow_trainer` / `admin_trainer`.
+    #[serde(default)]
+    pub allow_trainer_menu: Option<String>,
+    /// `v4.3.2`: Global traffic & crowds policy (`false` = normal traffic, `true` = empty world).
+    #[serde(default)]
+    pub empty_world: bool,
+    /// `v4.3.2`: Optional initial authoritative weather name or index (`""` = follow authority/admin).
+    #[serde(default)]
+    pub default_weather: String,
+    /// `v4.3.2`: Optional initial authoritative clock hour (`-1` = unset, `0..=23` = fixed start hour).
+    #[serde(default = "default_unset_i8")]
+    pub default_hour: i8,
+    /// `v4.3.2`: Optional initial authoritative clock minute (`-1` = unset, `0..=59`).
+    #[serde(default = "default_unset_i8")]
+    pub default_minute: i8,
+    /// `v4.3.2`: Freeze authoritative server clock at the current hour/minute (default `false`).
+    #[serde(default)]
+    pub clock_paused: bool,
+    /// `v4.3.2`: Periodic gentle world weather & clock sync interval in seconds (default `15`, `3..=120`).
+    #[serde(default = "default_world_sync_interval_secs")]
+    pub world_sync_interval_secs: u64,
     /// Optional explicit non-zero server ID for master-list deduplication (`0` = derive automatically).
     pub server_id: u64,
     /// Admin player UIDs or case-insensitive display names granted server operator privileges (`SummonAll`, etc.).
@@ -131,6 +193,13 @@ impl Default for ServerConfig {
             require_account_auth: false,
             allow_trainer: true,
             admin_trainer: true,
+            allow_trainer_menu: None,
+            empty_world: false,
+            default_weather: String::new(),
+            default_hour: -1,
+            default_minute: -1,
+            clock_paused: false,
+            world_sync_interval_secs: default_world_sync_interval_secs(),
             server_id: 0,
             admins: Vec::new(),
         }
@@ -169,6 +238,54 @@ impl ServerConfig {
             .map(|a| a.trim().to_owned())
             .filter(|a| !a.is_empty())
             .collect();
+        self.default_weather = self.default_weather.trim().to_owned();
+        self.default_hour = self.default_hour.clamp(-1, 23);
+        self.default_minute = self.default_minute.clamp(-1, 59);
+        self.world_sync_interval_secs = self.world_sync_interval_secs.clamp(3, 120);
+        if let Some(raw_policy) = self.allow_trainer_menu.clone() {
+            if let Some(policy) = TrainerMenuPolicy::parse(&raw_policy) {
+                self.set_trainer_menu_policy(policy);
+            } else {
+                self.allow_trainer_menu = None;
+            }
+        }
+    }
+
+    /// Returns the effective `TrainerMenuPolicy` derived from `allow_trainer_menu` (if set)
+    /// or legacy `allow_trainer` / `admin_trainer` booleans.
+    #[inline]
+    pub fn trainer_menu_policy(&self) -> TrainerMenuPolicy {
+        if let Some(ref raw) = self.allow_trainer_menu
+            && let Some(policy) = TrainerMenuPolicy::parse(raw)
+        {
+            return policy;
+        }
+        if self.allow_trainer {
+            TrainerMenuPolicy::Everyone
+        } else if self.admin_trainer {
+            TrainerMenuPolicy::Admins
+        } else {
+            TrainerMenuPolicy::Off
+        }
+    }
+
+    /// Updates `allow_trainer_menu`, `allow_trainer`, and `admin_trainer` atomically.
+    pub fn set_trainer_menu_policy(&mut self, policy: TrainerMenuPolicy) {
+        self.allow_trainer_menu = Some(policy.as_str().to_owned());
+        match policy {
+            TrainerMenuPolicy::Everyone => {
+                self.allow_trainer = true;
+                self.admin_trainer = true;
+            }
+            TrainerMenuPolicy::Admins => {
+                self.allow_trainer = false;
+                self.admin_trainer = true;
+            }
+            TrainerMenuPolicy::Off => {
+                self.allow_trainer = false;
+                self.admin_trainer = false;
+            }
+        }
     }
 
     /// Returns the configured Lua VM memory ceiling in bytes (`4 MiB ..= 1024 MiB`).
@@ -181,11 +298,16 @@ impl ServerConfig {
     #[inline]
     pub fn server_policy_flags(&self) -> u8 {
         let mut flags = 0u8;
-        if !self.allow_trainer {
-            flags |= SERVER_FLAG_DISALLOW_TRAINER;
-        }
-        if self.admin_trainer {
-            flags |= SERVER_FLAG_ADMIN_TRAINER;
+        match self.trainer_menu_policy() {
+            TrainerMenuPolicy::Everyone => {
+                flags |= SERVER_FLAG_ADMIN_TRAINER;
+            }
+            TrainerMenuPolicy::Admins => {
+                flags |= SERVER_FLAG_DISALLOW_TRAINER | SERVER_FLAG_ADMIN_TRAINER;
+            }
+            TrainerMenuPolicy::Off => {
+                flags |= SERVER_FLAG_DISALLOW_TRAINER;
+            }
         }
         if self.require_account_auth {
             flags |= SERVER_FLAG_REQUIRE_ACCOUNT_AUTH;
@@ -288,6 +410,16 @@ public = true
 # Optional session gameplay flags.
 friendly_fire = false
 fair_play_no_godmode = false
+empty_world = false
+
+# Authoritative world weather & clock sync (`v4.3.2`):
+# Leave `default_weather = ""` and `default_hour = -1` to follow the server admin/authority,
+# or set e.g. `default_weather = "clear"`, `default_hour = 12`, `default_minute = 0`.
+default_weather = ""
+default_hour = -1
+default_minute = -1
+clock_paused = false
+world_sync_interval_secs = 15
 
 # Master relays that list this server (US-West, EU-Central & South America official relays by default).
 master_relays = [
@@ -326,9 +458,8 @@ restore_saved_position = true
 allow_name_fallback_uid = true
 # Set `require_account_auth = true` to require `/register <pass>` / `/login <pass>` before play.
 require_account_auth = false
-# Set `allow_trainer = false` to restrict client trainer features on RP/survival servers (`admin_trainer = true` exempts admins).
-allow_trainer = true
-admin_trainer = true
+# Trainer menu policy (`"everyone"` | `"admins"` | `"off"`):
+allow_trainer_menu = "everyone"
 "#
     .to_owned()
 }
@@ -344,5 +475,53 @@ mod tests {
         let s2: ServerConfig =
             toml::from_str("name = \"B\"\ntags = [\"freeroam\", \" rp \", \"\"]\n").unwrap();
         assert_eq!(s2.tags, "freeroam,rp");
+    }
+
+    #[test]
+    fn v432_allow_trainer_menu_policy_and_legacy_bool_compat() {
+        // Default preserves everyone-allowed behavior.
+        let def = ServerConfig::default();
+        assert_eq!(def.trainer_menu_policy(), TrainerMenuPolicy::Everyone);
+        assert_eq!(def.server_policy_flags() & SERVER_FLAG_DISALLOW_TRAINER, 0);
+
+        // Explicit `allow_trainer_menu = "admins"` sets DISALLOW_TRAINER | ADMIN_TRAINER.
+        let mut cfg_admins: ServerConfig =
+            toml::from_str("allow_trainer_menu = \"admins\"\n").unwrap();
+        cfg_admins.sanitize();
+        assert_eq!(cfg_admins.trainer_menu_policy(), TrainerMenuPolicy::Admins);
+        assert!(!cfg_admins.allow_trainer && cfg_admins.admin_trainer);
+        assert_eq!(
+            cfg_admins.server_policy_flags()
+                & (SERVER_FLAG_DISALLOW_TRAINER | SERVER_FLAG_ADMIN_TRAINER),
+            SERVER_FLAG_DISALLOW_TRAINER | SERVER_FLAG_ADMIN_TRAINER
+        );
+
+        // Explicit `allow_trainer_menu = "off"` sets DISALLOW_TRAINER without ADMIN_TRAINER.
+        let mut cfg_off: ServerConfig =
+            toml::from_str("allow_trainer_menu = \"off\"\n").unwrap();
+        cfg_off.sanitize();
+        assert_eq!(cfg_off.trainer_menu_policy(), TrainerMenuPolicy::Off);
+        assert!(!cfg_off.allow_trainer && !cfg_off.admin_trainer);
+        assert_eq!(
+            cfg_off.server_policy_flags()
+                & (SERVER_FLAG_DISALLOW_TRAINER | SERVER_FLAG_ADMIN_TRAINER),
+            SERVER_FLAG_DISALLOW_TRAINER
+        );
+
+        // Explicit `allow_trainer_menu = "everyone"` clears DISALLOW_TRAINER even if legacy bools were false.
+        let mut cfg_all: ServerConfig = toml::from_str(
+            "allow_trainer = false\nadmin_trainer = false\nallow_trainer_menu = \"everyone\"\n",
+        )
+        .unwrap();
+        cfg_all.sanitize();
+        assert_eq!(cfg_all.trainer_menu_policy(), TrainerMenuPolicy::Everyone);
+        assert!(cfg_all.allow_trainer && cfg_all.admin_trainer);
+        assert_eq!(cfg_all.server_policy_flags() & SERVER_FLAG_DISALLOW_TRAINER, 0);
+
+        // Legacy TOML without `allow_trainer_menu` keeps legacy `allow_trainer` / `admin_trainer` semantics!
+        let mut legacy: ServerConfig =
+            toml::from_str("allow_trainer = false\nadmin_trainer = true\n").unwrap();
+        legacy.sanitize();
+        assert_eq!(legacy.trainer_menu_policy(), TrainerMenuPolicy::Admins);
     }
 }

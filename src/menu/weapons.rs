@@ -317,6 +317,12 @@ impl MenyooState {
                     "Wipes equipped, purchased & personal trunk weapons safely (keeps phone & fists)!",
                     true,
                 ));
+                items.push(MenuItem::option(
+                    "Remove All Weapons (Incl. Locker)",
+                    Action::RemoveAllWeaponsInclLocker,
+                    "Wipes carried, purchased, trunk & locker weapons safely (keeps phone & fists)!",
+                    true,
+                ));
             }
 
             SubmenuId::WeaponFunMods => {

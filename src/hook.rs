@@ -294,6 +294,7 @@ pub enum MainThreadCmd {
     // Schema v6 Wave 1-3 live trainer actions
     SetWorldGravity(f32),
     RemoveAllWeapons,
+    RemoveAllWeaponsInclLocker,
     RemoveCurrentWeapon,
     RefillAllAmmo,
     ClearArea { vehicles: bool, peds: bool, props: bool, radius: f32 },
@@ -1021,6 +1022,8 @@ pub enum MainThreadCmd {
     SaveCurrentWeaponLoadout,
     /// v3.1.9 (`#578` #1): Clamps any overflowed `> $250M` cash caps down to safe `$250M` across all 3 cap layers!
     RepairOverflowedCashCaps,
+    /// v4.3.2: Losslessly merges legacy duplicate Checking/Savings containers, rebalances over-cap Savings tiers, and refreshes Phone Banking!
+    RepairBuckMeAccounts,
     /// v3.1.9 (`#578` #4D): Resets `SA_Fatigued (10)` to `0` (clears tiredness/eye-bags; optional fresh-face clears `17`/`23` + decals).
     ClearTirednessAndEyeBags { fresh_face: bool },
     /// v3.1.9 (`#578` #5): Enables/disables the engine's native built-in First-Person Camera (`camFirstPersonCamera`, real legs & viewmodel!).
@@ -2311,6 +2314,7 @@ static CAM_SUSPEND_FOR_CUTSCENE_OR_PHONE: AtomicBool = AtomicBool::new(false);
 static CAM_IN_INTERIOR_LIVE: AtomicBool = AtomicBool::new(false);
 static IN_CUTSCENE_LIVE: AtomicBool = AtomicBool::new(false);
 static TP_CAM_AUTO_PAUSED_AIM_SCOPE: AtomicBool = AtomicBool::new(false);
+static CAM_FP_SCRIPTED_OR_INTERACTION: AtomicBool = AtomicBool::new(false);
 static CAM_IS_NATIVE_FP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CAM_FP_SCOPE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static COOP_SLOWMO_WAS_BLOCKING: AtomicBool = AtomicBool::new(false);
@@ -2355,6 +2359,12 @@ static CAM_ORBIT_DOM_CAM_ADDR: AtomicUsize = AtomicUsize::new(0);
 static CAM_ORBIT_TP_DOM_FLAG_ADDR: AtomicUsize = AtomicUsize::new(0);
 static CAM_ORBIT_PRECOLL_FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
 static CAM_ORBIT_POST_SEEN_SEQ: AtomicU64 = AtomicU64::new(0);
+static CAM_ORBIT_PRECOLL_CF_X_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static CAM_ORBIT_PRECOLL_CF_Y_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static CAM_ORBIT_PRECOLL_CF_Z_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static CAM_ORBIT_PRECOLL_DX_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static CAM_ORBIT_PRECOLL_DY_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static CAM_ORBIT_PRECOLL_DZ_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 static CAM_ORBIT_HOOK_INSTALL_TRIED: AtomicBool = AtomicBool::new(false);
 static DISABLE_LENS_FLARE_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAVED_LENS_FLARE_STATE: Mutex<Option<(u8, u8, f32)>> = Mutex::new(None);
@@ -4177,7 +4187,19 @@ static LSC_MODS_APPLIED: AtomicU32 = AtomicU32::new(0);
 static RAPID_FIRE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RAPID_FIRE_MULT_BITS: AtomicU32 = AtomicU32::new(4.0f32.to_bits());
 static RAPID_FIRE_SAVED_ORIG: OnceLock<Mutex<HashMap<usize, [f32; 4]>>> = OnceLock::new();
+/// `v4.3.2` (`@krishna_palpattuwar`): Saved `(orig_inv_tbs_11a8, orig_tbs_11ac)` per live `CWeapon*`
+/// so Rapid Fire updates & cleanly restores the live cached fire rate (`0x012e19b0`)!
+static RAPID_FIRE_SAVED_CUR_WEP: OnceLock<Mutex<HashMap<usize, (f32, f32)>>> = OnceLock::new();
 static ONE_HIT_KILL_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// `v4.3.2` (`@krishna_palpattuwar`): Saved original `CWeaponDamageInfo::Damage (+0x18)` per address
+/// for One-Hit Kill, Damage Multiplier, and Tranquilizer Non-Lethal clamp (clean restore on OFF/switch/uninstall)!
+static WEP_DMG_INFO_SAVED_ORIG: OnceLock<Mutex<HashMap<usize, f32>>> = OnceLock::new();
+static WEP_DMG_OVERRIDE_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TRANQ_PREV_SHOOTING: AtomicBool = AtomicBool::new(false);
+static TRANQ_PREV_FIRE_HELD: AtomicBool = AtomicBool::new(false);
+static TRANQ_PREV_WEP_PTR: AtomicU64 = AtomicU64::new(0);
+static TRANQ_PREV_CLIP: AtomicI32 = AtomicI32::new(-1);
+static TRANQ_LAST_HOLD_TICK: AtomicU64 = AtomicU64::new(0);
 static WORLDPROBE_RAYCAST_HITS: AtomicU32 = AtomicU32::new(0);
 static PREV_WEP_CLIP_AMMO: AtomicU32 = AtomicU32::new(u32::MAX);
 static LAST_ITEM_VARS: Mutex<(u32, Vec<u32>, u32)> = Mutex::new((0, Vec::new(), 0));
@@ -4550,13 +4572,14 @@ pub fn enrich_saved_vehicle_from_live(v: &mut trainer::SavedCustomVehicle) {
     if !owner_matches {
         return;
     }
-    if v.plate_text.trim().is_empty() {
+    if v.plate_text.trim().is_empty() || v.plate_text.eq_ignore_ascii_case("MENYOO") {
         let live_plate = live_vehicle_plate_text();
         if !live_plate.trim().is_empty() {
             v.plate_text = live_plate;
         }
     }
-    if v.primary_rgb == [0, 0, 0]
+    if !v.has_custom_primary_rgb
+        && v.primary_rgb == [0, 0, 0]
         && v.paint_ids[0] == 0
         && v.paint_preset_idx == 0
         && let Some(rgb) = live_vehicle_primary_rgb()
@@ -5321,6 +5344,16 @@ struct DeferredPostSwapOutfit {
 }
 static PENDING_DEFERRED_POST_SWAP_OUTFIT: Mutex<Option<DeferredPostSwapOutfit>> = Mutex::new(None);
 static HAS_PENDING_DEFERRED_POST_SWAP_OUTFIT: AtomicBool = AtomicBool::new(false);
+struct DeferredDonorNpcOverlay {
+    parts: Vec<trainer::SavedMetaPedPart>,
+    donor_scale: Option<f32>,
+    ticks_left: u32,
+    wait_stream_ticks: u32,
+}
+static PENDING_DONOR_NPC_COPY_OVERLAY: Mutex<Option<DeferredDonorNpcOverlay>> = Mutex::new(None);
+static HAS_PENDING_DONOR_NPC_COPY_OVERLAY: AtomicBool = AtomicBool::new(false);
+/// v4.3.2 (`GH #145`): Locked non-default world clock `ms_per_minute` (`0` = unlocked / vanilla `5000 ms/min`).
+static CLOCK_MS_PER_MIN_LOCK: AtomicU32 = AtomicU32::new(0);
 static FREE_PURCHASES_SNAPSHOT: Mutex<Vec<(usize, i32)>> = Mutex::new(Vec::new());
 static FREE_PURCHASES_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DIAG_FREE_PURCHASES_ZEROED: AtomicU32 = AtomicU32::new(0);
@@ -5487,6 +5520,7 @@ struct CoopPeerLocoEntry {
     last_blend_tier: u8,
     stationary_stuck_ticks: u8,
     was_swimming: bool,
+    last_horiz_dist: f32,
 }
 
 static COOP_WORLD_SYNC_ENTS: Mutex<Vec<CoopWorldSyncSlot>> = Mutex::new(Vec::new());
@@ -5703,6 +5737,10 @@ struct GuestMissionObjectSlot {
     str_tok: u32,
     last_flags: u8,
     last_seen_tick: u64,
+    pending_spawn_tick: u64,
+    pre_existing: Vec<u64>,
+    spawn_attempts: u8,
+    owned_by_guest: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -6939,6 +6977,15 @@ static HAS_PENDING_WEP_EQUIP: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_PROP: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_PROP_LOCATE: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_PED: AtomicBool = AtomicBool::new(false);
+struct PendingSpawnedPedSettle {
+    ped_ptr: u64,
+    token: u32,
+    ticks_left: u16,
+    retry_attempts: u8,
+}
+static HAS_RECENT_SPAWNED_PED_PINS: AtomicBool = AtomicBool::new(false);
+static RECENT_SPAWNED_PED_PINS: Mutex<Vec<PendingSpawnedPedSettle>> = Mutex::new(Vec::new());
+static SQUAD_METAPED_RETRIES: Mutex<Vec<(u64, u8)>> = Mutex::new(Vec::new());
 static HAS_WEAPON_QUEUE: AtomicBool = AtomicBool::new(false);
 static LOOP_MASK: AtomicU64 = AtomicU64::new(0);
 static LOOP_MASK_EX: AtomicU64 = AtomicU64::new(0);
@@ -9020,6 +9067,11 @@ extern "system" fn menyoo_cam_orbit_pos_update_hook(comp: u64) {
         orig_fn(comp);
         return;
     }
+    let pre_delta = [
+        shifted[0] - pivot_pos[0],
+        shifted[1] - pivot_pos[1],
+        shifted[2] - pivot_pos[2],
+    ];
     let shifted_packed = trainer::pack_sector_pos(shifted);
     unsafe {
         std::ptr::write_volatile((pivot_comp + 0x10) as *mut [u32; 4], shifted_packed);
@@ -9029,11 +9081,28 @@ extern "system" fn menyoo_cam_orbit_pos_update_hook(comp: u64) {
     unsafe {
         std::ptr::write_volatile((pivot_comp + 0x10) as *mut [u32; 4], orig_pivot_packed);
     }
+    CAM_ORBIT_PRECOLL_CF_X_BITS.store(cf[0].to_bits(), Ordering::Relaxed);
+    CAM_ORBIT_PRECOLL_CF_Y_BITS.store(cf[1].to_bits(), Ordering::Relaxed);
+    CAM_ORBIT_PRECOLL_CF_Z_BITS.store(cf[2].to_bits(), Ordering::Relaxed);
+    CAM_ORBIT_PRECOLL_DX_BITS.store(pre_delta[0].to_bits(), Ordering::Relaxed);
+    CAM_ORBIT_PRECOLL_DY_BITS.store(pre_delta[1].to_bits(), Ordering::Relaxed);
+    CAM_ORBIT_PRECOLL_DZ_BITS.store(pre_delta[2].to_bits(), Ordering::Relaxed);
     CAM_ORBIT_PRECOLL_FRAME_SEQ.fetch_add(1, Ordering::Release);
 }
 
-/// Pure Stage 2 (`GH #86`, `#1310` §1) camera auto-pause evaluator across all verified engine
-/// director/camera globals (director/camera flags & scope offsets).
+/// Pure `v4.3.2` (`GH #178`) detector for single-frame 180-degree camera basis flips
+/// (Look-Behind press/release or hard camera cut): `menyoo_cam_orbit_pos_update_hook` runs BEFORE
+/// `g_RenderedCamFrame` updates for the current frame, so if the fresh forward axis flips by
+/// `> ~75 deg` (`dot < 0.25`) relative to the previous-frame basis used pre-collision, the post
+/// hook undoes the stale world delta and re-applies the custom 3P XYZ offset with the fresh basis.
+#[inline]
+pub(crate) fn is_tp_cam_precoll_basis_flipped(prev_cf: [f32; 3], cur_cf: [f32; 3]) -> bool {
+    let dot = prev_cf[0] * cur_cf[0] + prev_cf[1] * cur_cf[1] + prev_cf[2] * cur_cf[2];
+    dot.is_finite() && dot < 0.25
+}
+
+/// Pure Stage 2 (`GH #86`, `#1310` §1, `v4.3.2` `GH #178`) camera auto-pause evaluator across all
+/// verified engine director/camera globals (director/camera flags & scope offsets).
 /// Returns `(hard_suspend_cutscene_or_fp, aim_scope_or_script_pause)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -9047,7 +9116,7 @@ pub(crate) fn eval_tp_cam_auto_pause_flags(
     flag_script_dir: u8,
     flag_native_or_script_fp: u8,
     flag_fp_shooter_aim: u8,
-    flag_tp_follow_dom: u8,
+    _flag_tp_follow_dom: u8,
     gp_fp_scope: u8,
     _aiming_or_reticle: bool,
 ) -> (bool, bool) {
@@ -9056,12 +9125,12 @@ pub(crate) fn eval_tp_cam_auto_pause_flags(
         return (hard_suspend, false);
     }
     // Pause strictly on R3 Weapon Scope (`gp_fp_scope`), 1P shooter/scope aim (`flag_fp_shooter_aim`),
-    // ATMs / Scripted Cameras (`flag_script_dir`, `non_gp_or_blending`, `flag_tp_follow_dom == 0`),
-    // Phone, and Cutscenes — keeping Custom 3P Camera active during normal over-the-shoulder aiming!
+    // ATMs / Scripted Cameras (`flag_script_dir`, `non_gp_or_blending`), Phone, and Cutscenes.
+    // Do NOT pause on `flag_tp_follow_dom == 0`: third-person Rifle/RPG aiming (`camThirdPersonAimCamera`)
+    // drops `flag_tp_follow_dom` to 0 while remaining inside `camGameplayDirector` (`GH #178`).
     let non_gp_or_blending = (dom_dir != 0 && gp_dir != 0 && dom_dir != gp_dir) || active_dirs > 1;
     let aim_scope_atm = flag_script_dir != 0
         || non_gp_or_blending
-        || flag_tp_follow_dom == 0
         || flag_fp_shooter_aim != 0
         || gp_fp_scope != 0;
     (hard_suspend, aim_scope_atm)
@@ -9076,9 +9145,10 @@ pub(crate) fn is_engine_optic_scope_fov(raw_fov_deg: f32) -> bool {
     raw_fov_deg.is_finite() && raw_fov_deg > 1.0 && raw_fov_deg < 38.0
 }
 
-/// Pure `v4.1.1` (`GH #86`, RE-6a) unconditional ATM / Barber / Shop / Scripted / AnimScene camera
-/// guard: NEVER gated behind `auto_pause_aim_scope` so Custom 3P XYZ & 3P FOV ALWAYS yield cleanly
-/// on scripted interaction cameras (ATMs, barbers, hair/makeup, shops, wardrobes, anim scenes)!
+/// Pure `v4.1.1` (`GH #86`, RE-6a) & `v4.3.2` (`GH #178`) unconditional ATM / Barber / Shop /
+/// Scripted / AnimScene camera guard: NEVER gated behind `auto_pause_aim_scope` so Custom 3P XYZ
+/// & 3P FOV ALWAYS yield cleanly on scripted interaction cameras while staying active during
+/// third-person Rifle/RPG aiming (`camThirdPersonAimCamera`, where `flag_tp_follow_dom == 0`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn is_scripted_or_interaction_cam(
@@ -9089,7 +9159,7 @@ pub(crate) fn is_scripted_or_interaction_cam(
     active_dirs: u32,
     flag_cut_cin: u8,
     flag_script_dir: u8,
-    flag_tp_follow_dom: u8,
+    _flag_tp_follow_dom: u8,
 ) -> bool {
     let non_gp_or_blending = (dom_dir != 0 && gp_dir != 0 && dom_dir != gp_dir) || active_dirs > 1;
     let is_anim_scene = anim_scene_dir > 0x10000 && dom_dir == anim_scene_dir;
@@ -9097,7 +9167,30 @@ pub(crate) fn is_scripted_or_interaction_cam(
         || flag_cut_cin != 0
         || flag_script_dir != 0
         || non_gp_or_blending
-        || flag_tp_follow_dom == 0
+        || is_anim_scene
+}
+
+/// First-person variant of [`is_scripted_or_interaction_cam`] (PR `#205`) that intentionally omits
+/// `flag_tp_follow_dom == 0`: native first-person cameras expose class A (`0xa2e92989`) rather than
+/// third-person follow class B (`0x1f13c983`), while real cutscene/phone/UIApp/letterbox, AnimScene,
+/// ScriptDir, and blending cameras still yield cleanly.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn is_fp_scripted_or_interaction_cam(
+    cutscene_or_phone: bool,
+    dom_dir: u64,
+    gp_dir: u64,
+    anim_scene_dir: u64,
+    active_dirs: u32,
+    flag_cut_cin: u8,
+    flag_script_dir: u8,
+) -> bool {
+    let non_gp_or_blending = (dom_dir != 0 && gp_dir != 0 && dom_dir != gp_dir) || active_dirs > 1;
+    let is_anim_scene = anim_scene_dir > 0x10000 && dom_dir == anim_scene_dir;
+    cutscene_or_phone
+        || flag_cut_cin != 0
+        || flag_script_dir != 0
+        || non_gp_or_blending
         || is_anim_scene
 }
 
@@ -9192,7 +9285,16 @@ extern "system" fn menyoo_cam_fov_post_update() {
         live_flag_script_dir,
         live_flag_tp_follow_dom,
     );
-    let fp_yielded = should_yield_fp_cam(cam_suspended, live_scripted_or_interaction);
+    let live_fp_scripted_or_interaction = is_fp_scripted_or_interaction_cam(
+        live_letterbox,
+        live_dom_dir,
+        live_gp_dir,
+        live_anim_scene_dir,
+        live_active_dirs,
+        live_flag_cut_cin,
+        live_flag_script_dir,
+    );
+    let fp_yielded = should_yield_fp_cam(cam_suspended, live_fp_scripted_or_interaction);
     // Zero-lag frame-accurate optic scope / binoculars zoom detector (`RE-6a/b`): inspect the
     // engine's fresh pre-override vertical FOV BEFORE touching it!
     let fov_addr = CAM_FOV_ADDR.load(Ordering::Relaxed) as usize;
@@ -9662,21 +9764,45 @@ extern "system" fn menyoo_cam_fov_post_update() {
             let precoll_seq = CAM_ORBIT_PRECOLL_FRAME_SEQ.load(Ordering::Acquire);
             let precoll_handled = precoll_seq != CAM_ORBIT_POST_SEEN_SEQ.swap(precoll_seq, Ordering::AcqRel);
             if want_tp_cam
-                && !precoll_handled
                 && let (Some(cr), Some(cf), Some(cu)) = (
                     trainer::safe_read::<[f32; 4]>(cam_mat),
                     trainer::safe_read::<[f32; 4]>(cam_mat + 0x10),
                     trainer::safe_read::<[f32; 4]>(cam_mat + 0x20),
                 )
             {
-                out = apply_tp_cam_local_offset(
-                    out,
-                    [cr[0], cr[1], cr[2]],
-                    [cf[0], cf[1], cf[2]],
-                    [cu[0], cu[1], cu[2]],
-                    tp_xyz,
-                    tp_alpha,
-                );
+                if !precoll_handled {
+                    out = apply_tp_cam_local_offset(
+                        out,
+                        [cr[0], cr[1], cr[2]],
+                        [cf[0], cf[1], cf[2]],
+                        [cu[0], cu[1], cu[2]],
+                        tp_xyz,
+                        tp_alpha,
+                    );
+                } else {
+                    // `v4.3.2` (`GH #178`): If Look-Behind (`C`/`R3`) flipped the camera basis 180°
+                    // after pre-collision ran with the previous frame's `cam_mat`, undo the stale
+                    // world offset and re-apply using the fresh current-frame camera basis!
+                    let prev_cf = [
+                        f32::from_bits(CAM_ORBIT_PRECOLL_CF_X_BITS.load(Ordering::Relaxed)),
+                        f32::from_bits(CAM_ORBIT_PRECOLL_CF_Y_BITS.load(Ordering::Relaxed)),
+                        f32::from_bits(CAM_ORBIT_PRECOLL_CF_Z_BITS.load(Ordering::Relaxed)),
+                    ];
+                    if is_tp_cam_precoll_basis_flipped(prev_cf, [cf[0], cf[1], cf[2]]) {
+                        let pre_dx = f32::from_bits(CAM_ORBIT_PRECOLL_DX_BITS.load(Ordering::Relaxed));
+                        let pre_dy = f32::from_bits(CAM_ORBIT_PRECOLL_DY_BITS.load(Ordering::Relaxed));
+                        let pre_dz = f32::from_bits(CAM_ORBIT_PRECOLL_DZ_BITS.load(Ordering::Relaxed));
+                        let undone = [out[0] - pre_dx, out[1] - pre_dy, out[2] - pre_dz];
+                        out = apply_tp_cam_local_offset(
+                            undone,
+                            [cr[0], cr[1], cr[2]],
+                            [cf[0], cf[1], cf[2]],
+                            [cu[0], cu[1], cu[2]],
+                            tp_xyz,
+                            tp_alpha,
+                        );
+                    }
+                }
             }
             if veh_shift_m.abs() > 0.0005 {
                 out = [
@@ -11089,6 +11215,7 @@ pub fn uninstall() -> Result<(), &'static str> {
     uninstall_veh_light_build_hook();
     uninstall_proj_detonate_hook();
     uninstall_back_wep_strap_hook();
+    uninstall_ped_stamina_set_hook();
     uninstall_tp_cam_precollision_vtable_hook();
     set_proxy_suppress_lb(false);
     restore_water_flood_world_and_vfx(true);
@@ -11183,6 +11310,11 @@ pub fn uninstall() -> Result<(), &'static str> {
     if let Ok(mut g) = PENDING_DEFERRED_POST_SWAP_OUTFIT.lock() {
         *g = None;
     }
+    HAS_PENDING_DONOR_NPC_COPY_OVERLAY.store(false, Ordering::Release);
+    if let Ok(mut g) = PENDING_DONOR_NPC_COPY_OVERLAY.lock() {
+        *g = None;
+    }
+    CLOCK_MS_PER_MIN_LOCK.store(0, Ordering::Release);
     restore_free_purchases_snapshot();
     FREE_PURCHASES_WAS_ACTIVE.store(false, Ordering::Release);
     DIAG_FREE_PURCHASES_ZEROED.store(0, Ordering::Relaxed);
@@ -11416,6 +11548,12 @@ pub fn uninstall() -> Result<(), &'static str> {
     uninstall_rainbomizer_hooks();
     crate::scripts::stop_all_scripts();
     restore_all_rapid_fire_weapons(&h.rvas);
+    restore_all_weapon_damage_modes();
+    WEP_DMG_OVERRIDE_WAS_ACTIVE.store(false, Ordering::Relaxed);
+    TRANQ_PREV_SHOOTING.store(false, Ordering::Relaxed);
+    TRANQ_PREV_FIRE_HELD.store(false, Ordering::Relaxed);
+    TRANQ_PREV_WEP_PTR.store(0, Ordering::Relaxed);
+    TRANQ_PREV_CLIP.store(-1, Ordering::Relaxed);
     if let Ok(mut s) = LSC_SCAN_SNAPSHOT.lock() {
         *s = (0, Vec::new());
     }
@@ -11506,6 +11644,17 @@ pub fn uninstall() -> Result<(), &'static str> {
     HAS_PENDING_PROP.store(false, Ordering::Relaxed);
     HAS_PENDING_PROP_LOCATE.store(false, Ordering::Relaxed);
     HAS_PENDING_PED.store(false, Ordering::Relaxed);
+    HAS_RECENT_SPAWNED_PED_PINS.store(false, Ordering::Relaxed);
+    if let Ok(mut pins) = RECENT_SPAWNED_PED_PINS.lock() {
+        for mut e in pins.drain(..) {
+            if e.token != 0 {
+                release_str_request(h.base, &h.rvas, &mut e.token);
+            }
+        }
+    }
+    if let Ok(mut sr) = SQUAD_METAPED_RETRIES.lock() {
+        sr.clear();
+    }
     HAS_WEAPON_QUEUE.store(false, Ordering::Relaxed);
     HAS_TEXT_RESOLVE.store(false, Ordering::Relaxed);
     if let Ok(mut p) = PENDING_SPAWN.lock() {
@@ -11990,6 +12139,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || WAVE_SURVIVAL_ACTIVE.load(Ordering::Relaxed)
         || RAPID_FIRE_ACTIVE.load(Ordering::Relaxed)
         || ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed)
+        || WEP_DMG_OVERRIDE_WAS_ACTIVE.load(Ordering::Relaxed)
         || HAS_PENDING_BAG_GUID.load(Ordering::Relaxed)
         || (CASH_CAPS_AUTO_UNLOCKED.load(Ordering::Relaxed) && tick % 120 == 0)
         || (KEEP_CUSTOM_CASH_CAPS_ON_BOOT.load(Ordering::Relaxed)
@@ -12049,6 +12199,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || crate::coop::should_block_local_slowmo()
         || COOP_SLOWMO_WAS_BLOCKING.load(Ordering::Relaxed)
         || HAS_PENDING_HEAD_HAIR_RESTORE.load(Ordering::Relaxed)
+        || HAS_RECENT_SPAWNED_PED_PINS.load(Ordering::Relaxed)
         || (VEH_HEADLIGHT_HOOK_ACTIVE.load(Ordering::Relaxed) && tick % 15 == 0)
         || crate::config::lock_wanted_level()
         || LOCK_WANTED_WAS_ACTIVE.load(Ordering::Relaxed)
@@ -12064,6 +12215,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || live_v424_verify_enabled()
         || live_v425_verify_enabled()
         || HAS_PENDING_DEFERRED_POST_SWAP_OUTFIT.load(Ordering::Acquire)
+        || HAS_PENDING_DONOR_NPC_COPY_OVERLAY.load(Ordering::Acquire)
+        || (CLOCK_MS_PER_MIN_LOCK.load(Ordering::Relaxed) != 0 && tick % 60 == 0)
         || FREE_PURCHASES_WAS_ACTIVE.load(Ordering::Relaxed)
         || crate::config::free_purchases()
         || crate::config::disable_afk_cam()
@@ -12293,6 +12446,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
         if let Some(t0) = pt0 {
             record_loop_profile_us(PROF_ASYNC_QUEUES, t0.elapsed().as_micros() as u64);
         }
+    }
+    if HAS_RECENT_SPAWNED_PED_PINS.load(Ordering::Acquire) {
+        step_spawned_ped_visibility_settle(base, &rvas, tick);
     }
     let prevent_lockdown_on = crate::config::prevent_shop_lockdown();
     if prevent_lockdown_on || SHOP_LOCKDOWN_WAS_ACTIVE.load(Ordering::Relaxed) {
@@ -12694,12 +12850,6 @@ extern "system" fn menyoo_main_tick_trampoline() {
         if (loops & LOOP_INF_AMMO) != 0 {
             apply_weapon_inf_ammo(base, &rvas, true);
         }
-        if (loops & LOOP_ONE_HIT_KILL) != 0 || ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed) {
-            apply_weapon_damage_mult(base, &rvas, 1000.0);
-        } else if (loops & LOOP_DAMAGE_MULT) != 0 {
-            let m = f32::from_bits(WEP_DAMAGE_MULT_BITS.load(Ordering::Relaxed));
-            apply_weapon_damage_mult(base, &rvas, m);
-        }
         if (loops & LOOP_SPOONER_MODE) != 0 {
             refresh_spooner_hud(rvas.ped_pos_packed);
         }
@@ -12707,7 +12857,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
             step_jump_around(base, &rvas);
         }
         if (loops & LOOP_INF_STAMINA) != 0 {
-            apply_ped_replenish_stamina_only(base, &rvas);
+            step_infinite_stamina_only(base, &rvas);
         }
         if (loops & LOOP_INF_CORES_SPECIAL) != 0 {
             apply_ped_replenish_all_cores(base, &rvas);
@@ -12764,6 +12914,32 @@ extern "system" fn menyoo_main_tick_trampoline() {
         if let Some(t0) = pt0 {
             record_loop_profile_us(PROF_PERIODIC_LOOPS, t0.elapsed().as_micros() as u64);
         }
+    }
+    // 6c. Live `CWeaponDamageInfo::Damage (+0x18)` override (`v4.3.2` — One-Hit Kill, Damage Multiplier,
+    //     Tranquilizer `1.0` non-lethal clamp): runs OUTSIDE `need_periodic` so standalone
+    //     `LOOP_EX_TRANQ_ROUNDS` and toggle-OFF restores ALWAYS execute immediately!
+    let tranq_dmg_on = (loops_ex & LOOP_EX_TRANQ_ROUNDS) != 0;
+    let ohk_dmg_on = (loops & LOOP_ONE_HIT_KILL) != 0 || ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed);
+    let mult_dmg_on = (loops & LOOP_DAMAGE_MULT) != 0;
+    if tranq_dmg_on || ohk_dmg_on || mult_dmg_on {
+        let just_entered = !WEP_DMG_OVERRIDE_WAS_ACTIVE.swap(true, Ordering::AcqRel);
+        if just_entered || tick % 4 == 0 {
+            if tranq_dmg_on {
+                apply_active_weapon_damage_modes_override(
+                    base,
+                    &rvas,
+                    WeaponDamageOverride::NonLethal(1.0),
+                );
+            } else if ohk_dmg_on {
+                apply_weapon_damage_mult(base, &rvas, 1000.0);
+            } else {
+                let m = f32::from_bits(WEP_DAMAGE_MULT_BITS.load(Ordering::Relaxed));
+                apply_weapon_damage_mult(base, &rvas, m);
+            }
+        }
+    } else if WEP_DMG_OVERRIDE_WAS_ACTIVE.swap(false, Ordering::AcqRel) {
+        restore_all_weapon_damage_modes();
+        apply_weapon_damage_mult_comp_only(base, &rvas, 1.0);
     }
     if has_plugins || has_scripts {
         let pt0 = prof.then(Instant::now);
@@ -18102,6 +18278,9 @@ fn step_extra_powers_and_photo_freeze(
     if AUTO_WEATHER_CYCLE_ON.load(Ordering::Relaxed) && tick % 30 == 0 {
         step_auto_weather_cycle(base, rvas);
     }
+    if tick % 60 == 0 {
+        step_clock_ms_per_min_lock(base, rvas);
+    }
     if (loops_ex & LOOP_EX_AUTO_TP_WAYPOINT) != 0 && tick % 12 == 0 {
         let pt0 = prof.then(Instant::now);
         step_auto_tp_waypoint(base, rvas, tick);
@@ -18233,6 +18412,9 @@ fn step_extra_powers_and_photo_freeze(
     }
     if HAS_PENDING_DEFERRED_POST_SWAP_OUTFIT.load(Ordering::Acquire) {
         step_pending_deferred_post_swap_outfit(base, rvas);
+    }
+    if HAS_PENDING_DONOR_NPC_COPY_OVERLAY.load(Ordering::Acquire) {
+        step_pending_donor_npc_copy_overlay(base, rvas);
     }
     if HAS_COPIED_NPC_OUTFIT_GUARD.load(Ordering::Relaxed) {
         step_copied_npc_outfit_guard(base, rvas, tick);
@@ -18638,11 +18820,22 @@ fn step_extra_powers_and_photo_freeze(
         }
     }
 
-    if RAPID_FIRE_ACTIVE.load(Ordering::Relaxed) && tick % 4 == 0 {
+    if RAPID_FIRE_ACTIVE.load(Ordering::Relaxed) {
         let mult = f32::from_bits(RAPID_FIRE_MULT_BITS.load(Ordering::Relaxed));
-        step_rapid_fire_weapon_info(base, rvas, mult);
+        if tick % 4 == 0 {
+            step_rapid_fire_weapon_info(base, rvas, mult);
+        }
+        // `v4.3.2` (`@krishna_palpattuwar`): clamp live `[CWeapon + 0x310/+0x314]` fire cooldowns
+        // every tick while firing so rapid fire fires immediately without waiting out vanilla delay!
+        if !BRIDGE.menu_open.load(Ordering::Relaxed) && input_fire_held() {
+            clamp_active_weapon_fire_cooldown(base, rvas, mult);
+        }
     }
-    if ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed) && tick % 10 == 0 {
+    if ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed)
+        && (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_TRANQ_ROUNDS) == 0
+        && tick % 10 == 0
+    {
+        WEP_DMG_OVERRIDE_WAS_ACTIVE.store(true, Ordering::Relaxed);
         apply_weapon_damage_mult(base, rvas, 1000.0);
     }
     if ANIMAL_JUMP_ARC_START_MS.load(Ordering::Relaxed) != 0 {
@@ -20223,6 +20416,11 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             let _ = trainer::direct_set_clock_paused(base, rvas, paused);
         }
         MainThreadCmd::SetClockMsPerMinute(ms) => {
+            if ms == 0 || ms == 5_000 {
+                CLOCK_MS_PER_MIN_LOCK.store(0, Ordering::Release);
+            } else {
+                CLOCK_MS_PER_MIN_LOCK.store(ms, Ordering::Release);
+            }
             if rvas.fn_clock_set_ms_per_minute != 0 && ms > 0 {
                 let f: extern "system" fn(u32) =
                     unsafe { std::mem::transmute((base + rvas.fn_clock_set_ms_per_minute) as usize) };
@@ -20313,6 +20511,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::SpoonerClearAll => spooner_clear_all(base, rvas),
         MainThreadCmd::SetWorldGravity(scale) => apply_world_gravity(base, rvas, scale),
         MainThreadCmd::RemoveAllWeapons => apply_remove_all_weapons(base, rvas),
+        MainThreadCmd::RemoveAllWeaponsInclLocker => apply_remove_all_weapons_incl_locker(base, rvas),
         MainThreadCmd::RemoveCurrentWeapon => apply_remove_current_weapon(base, rvas),
         MainThreadCmd::RefillAllAmmo => apply_refill_all_ammo(base, rvas),
         MainThreadCmd::ClearArea {
@@ -21528,10 +21727,15 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::SetOneHitKill(enabled) => {
             ONE_HIT_KILL_ACTIVE.store(enabled, Ordering::Relaxed);
             if enabled {
+                WEP_DMG_OVERRIDE_WAS_ACTIVE.store(true, Ordering::Relaxed);
                 apply_weapon_damage_mult(base, rvas, 1000.0);
-            } else {
+            } else if (LOOP_MASK.load(Ordering::Relaxed) & LOOP_DAMAGE_MULT) != 0 {
                 let m = f32::from_bits(WEP_DAMAGE_MULT_BITS.load(Ordering::Relaxed));
                 apply_weapon_damage_mult(base, rvas, m);
+            } else {
+                WEP_DMG_OVERRIDE_WAS_ACTIVE.store(false, Ordering::Relaxed);
+                restore_all_weapon_damage_modes();
+                apply_weapon_damage_mult_comp_only(base, rvas, 1.0);
             }
         }
         MainThreadCmd::InstantRefillWeaponAmmo => {
@@ -21858,6 +22062,10 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::RepairOverflowedCashCaps => {
             let repaired = apply_repair_overflowed_cash_caps(base, rvas);
+            DIAG_CASH_CAPS_REPAIRED.fetch_add(repaired, Ordering::Relaxed);
+        }
+        MainThreadCmd::RepairBuckMeAccounts => {
+            let repaired = apply_repair_buckme_accounts(base, rvas);
             DIAG_CASH_CAPS_REPAIRED.fetch_add(repaired, Ordering::Relaxed);
         }
         MainThreadCmd::ClearTirednessAndEyeBags { fresh_face } => {
@@ -22467,7 +22675,10 @@ fn step_prevent_shop_lockdown(base: u64, rvas: &RvaTable, enable: bool, tick: u6
                 0.0,
             );
         }
-        if first_tick || tick % 15 == 0 {
+        // `v4.3.2`: 120-tick (~2s) cleanup cadence prevents high-frequency witness-absolve /
+        // shocking-event clear churn from interfering with active shop & mission scripting.
+        const SHOP_LOCKDOWN_CLEAN_TICKS: u64 = 120;
+        if first_tick || tick % SHOP_LOCKDOWN_CLEAN_TICKS == 0 {
             if rvas.fn_remove_all_shocking_events != 0 {
                 let rem_all: extern "system" fn(u8) = unsafe {
                     std::mem::transmute((base + rvas.fn_remove_all_shocking_events) as usize)
@@ -22705,6 +22916,20 @@ static HAS_PENDING_SAVED_OUTFIT_SETTLE: AtomicBool = AtomicBool::new(false);
 static SAVED_OUTFIT_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 static LAST_SAVED_OUTFIT_PARTS_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// Pure `v4.3.2` (`GH #51`) guard: returns `true` ONLY when a saved vehicle has no custom RGB,
+/// no custom paint preset/IDs, and no saved `mod_items` — preventing factory `preset_hash` /
+/// `color_combo_idx` rewrites from wiping custom Black paint, liveries, or garage mods!
+#[inline]
+pub(crate) fn should_apply_saved_veh_factory_preset_and_combo(
+    v: &trainer::SavedCustomVehicle,
+) -> bool {
+    !(v.has_custom_primary_rgb
+        || v.has_custom_secondary_rgb
+        || v.paint_ids.iter().any(|&p| p > 0)
+        || v.paint_preset_idx > 0
+        || !v.mod_items.is_empty())
+}
+
 /// Pure `#51` paint conflict resolver: decides whether `primary_rgb` and `secondary_rgb` should
 /// override `paint_ids[0]` / `paint_ids[1]` AFTER preset paints are applied so custom RGB never
 /// gets clobbered by a preset ID, preset IDs never get overwritten by an untouched RGB slot, and
@@ -22736,17 +22961,19 @@ pub(crate) fn resolve_saved_veh_paint_overrides(v: &trainer::SavedCustomVehicle)
     } else {
         0
     };
-    let apply_custom_primary = v.primary_rgb != [0, 0, 0]
-        && !((has_meta_pri || has_raw_garage_mods)
-            && eff_pid0 == 0
-            && v.primary_rgb == DEFAULT_PRI_PLACEHOLDER)
-        && (eff_pid0 == 0 || v.primary_rgb != paint_preset_id_to_rgb(eff_pid0.min(159)));
-    let apply_custom_secondary = v.secondary_rgb != [0, 0, 0]
-        && !((has_meta_sec || has_raw_garage_mods)
-            && v.paint_ids[1] == 0
-            && v.secondary_rgb == DEFAULT_SEC_PLACEHOLDER)
-        && (v.paint_ids[1] == 0
-            || v.secondary_rgb != paint_preset_id_to_rgb(v.paint_ids[1].min(159)));
+    let apply_custom_primary = v.has_custom_primary_rgb
+        || (v.primary_rgb != [0, 0, 0]
+            && !((has_meta_pri || has_raw_garage_mods)
+                && eff_pid0 == 0
+                && v.primary_rgb == DEFAULT_PRI_PLACEHOLDER)
+            && (eff_pid0 == 0 || v.primary_rgb != paint_preset_id_to_rgb(eff_pid0.min(159))));
+    let apply_custom_secondary = v.has_custom_secondary_rgb
+        || (v.secondary_rgb != [0, 0, 0]
+            && !((has_meta_sec || has_raw_garage_mods)
+                && v.paint_ids[1] == 0
+                && v.secondary_rgb == DEFAULT_SEC_PLACEHOLDER)
+            && (v.paint_ids[1] == 0
+                || v.secondary_rgb != paint_preset_id_to_rgb(v.paint_ids[1].min(159))));
     (apply_custom_primary, apply_custom_secondary)
 }
 
@@ -23209,8 +23436,12 @@ fn restore_saved_veh_trim_combo_and_audio(
         let get_mc: extern "system" fn(u32) -> u64 =
             unsafe { std::mem::transmute((base + rvas.fn_get_veh_mod_comp) as usize) };
         let mc = get_mc(ent_id);
+        let allow_factory_preset_combo = should_apply_saved_veh_factory_preset_and_combo(v);
         if mc > 0x10000 {
-            if v.preset_hash != 0 && rvas.fn_veh_mod_comp_set_preset_hash != 0 {
+            if allow_factory_preset_combo
+                && v.preset_hash != 0
+                && rvas.fn_veh_mod_comp_set_preset_hash != 0
+            {
                 let cur_preset = trainer::safe_read::<u32>((mc + 0x2e4) as usize).unwrap_or(0);
                 if cur_preset != v.preset_hash {
                     let set_preset: extern "system" fn(u64, u32) = unsafe {
@@ -23220,7 +23451,10 @@ fn restore_saved_veh_trim_combo_and_audio(
                     touched_colors = true;
                 }
             }
-            if apply_combo && let Some(combo_idx) = v.color_combo_idx {
+            if allow_factory_preset_combo
+                && apply_combo
+                && let Some(combo_idx) = v.color_combo_idx
+            {
                 if rvas.fn_veh_color_comp_set_combo_idx != 0 {
                     let set_combo: extern "system" fn(u64, u8) = unsafe {
                         std::mem::transmute((base + rvas.fn_veh_color_comp_set_combo_idx) as usize)
@@ -23741,8 +23975,9 @@ fn apply_saved_custom_vehicle_stage1_mods(
     // validating & applying `v.mod_items` so N.O.O.S.E. / Police variants of multi-kit models
     // (like Vapid Lowline) restore 100% of their bullbar, lightbars, visor lights & livery!
     ensure_best_model_owned_veh_kit_for_saved(base, rvas, target_veh, v);
-    // Apply factory `preset_hash` BEFORE `v.mod_items` so a factory preset never clobbers custom liveries/parts!
-    if v.preset_hash != 0
+    // Apply factory `preset_hash` ONLY when no custom RGB/paints/mods exist so factory presets never clobber custom liveries/paint!
+    if should_apply_saved_veh_factory_preset_and_combo(v)
+        && v.preset_hash != 0
         && rvas.fn_get_veh_mod_comp != 0
         && rvas.fn_veh_mod_comp_set_preset_hash != 0
         && let Some(ent_id) = trainer::safe_read::<u32>((target_veh + rvas.ped_entity_id) as usize)
@@ -23767,9 +24002,15 @@ fn apply_saved_custom_vehicle_stage1_mods(
             }
         }
     }
-    for extra_id in 1..=13u32 {
-        if (v.extras_mask & (1u32 << extra_id)) != 0 {
-            apply_vehicle_extra(base, rvas, extra_id, true);
+    if v.extras_captured {
+        for extra_id in 1..=13u32 {
+            apply_vehicle_extra(base, rvas, extra_id, (v.extras_mask & (1u32 << extra_id)) != 0);
+        }
+    } else {
+        for extra_id in 1..=13u32 {
+            if (v.extras_mask & (1u32 << extra_id)) != 0 {
+                apply_vehicle_extra(base, rvas, extra_id, true);
+            }
         }
     }
     let target_h64 = read_entity_model_hash64(target_veh);
@@ -24117,8 +24358,10 @@ fn reset_body_override_atomics_only(live_ped: Option<u64>) {
     HAS_CUSTOM_BODY_MORPHS.store(false, Ordering::Release);
     DIAG_W6_ACTIVE_MORPH_OVERRIDES.store(0, Ordering::Relaxed);
     LAST_NATIVE_SCALE_PED.store(0, Ordering::Relaxed);
+    BODY_SKEL_TARGET_PED.store(0, Ordering::Release);
     store_scale_rebuild_fingerprint(ScaleRebuildFingerprint::default());
     clear_player_body_skeleton();
+    clear_companion_body_skeleton();
     if let Some(ped) = live_ped {
         LAST_BODY_EXPR_PED.store(ped, Ordering::Relaxed);
     }
@@ -24285,10 +24528,17 @@ fn sync_companion_protag_body_profile(base: u64, rvas: &RvaTable, local_ped: u64
         &[local_ped],
         64,
     );
-    let Some((_, comp_ped)) = nearby
-        .into_iter()
-        .find(|&(_, cand)| read_ped_model_hash64(cand) == Some(other_hash64))
-    else {
+    let Some((_, comp_ped)) = nearby.into_iter().find(|&(_, cand)| {
+        cand != local_ped
+            && read_ped_model_hash64(cand).is_some_and(|h| {
+                h == other_hash64
+                    && select_protag_slot_by_model_hash(
+                        h,
+                        rvas.protag_model_hash_0,
+                        rvas.protag_model_hash_1,
+                    ) == Some(other_slot)
+            })
+    }) else {
         clear_companion_body_skeleton();
         return;
     };
@@ -24477,33 +24727,43 @@ fn step_protag_body_profile_watcher(base: u64, rvas: &RvaTable, tick: u64) {
             if prev_slot != new_slot {
                 BODY_PROFILE_SWITCH_SEQ.fetch_add(1, Ordering::Release);
             }
-        } else if prev_slot != new_slot {
-            if let Ok(mut pending) = PENDING_SAVED_OUTFIT_SETTLE.try_lock() {
-                *pending = None;
+        } else {
+            // `v4.3.2` (`@infinitybad_ofc`): On ANY protagonist ped pointer change while separate
+            // body profiles are enabled, immediately clear companion skeleton/expression caches
+            // BEFORE applying the incoming profile so the outgoing companion's bone scales NEVER
+            // stick onto the newly active protagonist!
+            clear_companion_body_skeleton();
+            if let Ok(mut ck) = COMPANION_SKEL_CACHED_KEY.try_lock() {
+                *ck = (0, 0, 0, 0, 0);
             }
-            HAS_PENDING_SAVED_OUTFIT_SETTLE.store(false, Ordering::Release);
-            if in_cutscene {
-                // Defer engine re-apply until the cutscene ends so we neither disturb cutscene rigs
-                // nor prematurely disarm `PLAYER_SCALE_NATIVE_ACTIVE`, while IMMEDIATELY swapping
-                // in-memory body atomics to `PROTAG_BODY_PROFILES[new_slot]` so no concurrent tick
-                // can ever stamp outgoing protagonist values onto the incoming ped!
-                let next_prof = protag_body_profile(new_slot);
-                let next_has_morphs = CUSTOM_BODY_MORPHS
-                    .try_lock()
-                    .map(|g| !g[usize::from(new_slot.min(2))].is_empty())
-                    .unwrap_or(false);
-                swap_body_profile_atomics_for_deferred_slot(next_prof, next_has_morphs);
-                PENDING_PROTAG_PROFILE_POST_CUTSCENE.store(true, Ordering::Release);
-                BODY_PROFILE_SWITCH_SEQ.fetch_add(1, Ordering::Release);
-                return;
-            }
-            apply_stored_protag_body_profile(base, rvas, new_slot);
-            BODY_PROFILE_SWITCH_SEQ.fetch_add(1, Ordering::Release);
             if let Ok(mut ek) = COMPANION_EXPR_CACHED_KEY.try_lock() {
                 *ek = (0, 0, 0, 0, 0, 0);
             }
-            sync_companion_protag_body_profile(base, rvas, ped, new_slot);
-            return;
+            if prev_slot != new_slot {
+                if let Ok(mut pending) = PENDING_SAVED_OUTFIT_SETTLE.try_lock() {
+                    *pending = None;
+                }
+                HAS_PENDING_SAVED_OUTFIT_SETTLE.store(false, Ordering::Release);
+                if in_cutscene {
+                    // Defer engine re-apply until the cutscene ends so we neither disturb cutscene rigs
+                    // nor prematurely disarm `PLAYER_SCALE_NATIVE_ACTIVE`, while IMMEDIATELY swapping
+                    // in-memory body atomics to `PROTAG_BODY_PROFILES[new_slot]` so no concurrent tick
+                    // can ever stamp outgoing protagonist values onto the incoming ped!
+                    let next_prof = protag_body_profile(new_slot);
+                    let next_has_morphs = CUSTOM_BODY_MORPHS
+                        .try_lock()
+                        .map(|g| !g[usize::from(new_slot.min(2))].is_empty())
+                        .unwrap_or(false);
+                    swap_body_profile_atomics_for_deferred_slot(next_prof, next_has_morphs);
+                    PENDING_PROTAG_PROFILE_POST_CUTSCENE.store(true, Ordering::Release);
+                    BODY_PROFILE_SWITCH_SEQ.fetch_add(1, Ordering::Release);
+                    return;
+                }
+                apply_stored_protag_body_profile(base, rvas, new_slot);
+                BODY_PROFILE_SWITCH_SEQ.fetch_add(1, Ordering::Release);
+                sync_companion_protag_body_profile(base, rvas, ped, new_slot);
+                return;
+            }
         }
         new_slot
     };
@@ -24520,6 +24780,11 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     LOOP_MASK_EX.store(0, Ordering::Release);
     LOOP_MASK_EX2.store(0, Ordering::Release);
     AUTO_WEATHER_CYCLE_ON.store(false, Ordering::Release);
+    if CLOCK_MS_PER_MIN_LOCK.swap(0, Ordering::AcqRel) != 0 && rvas.fn_clock_set_ms_per_minute != 0 {
+        let f: extern "system" fn(u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_clock_set_ms_per_minute) as usize) };
+        f(5_000);
+    }
     if NEVER_WANTED_WAS_ACTIVE.swap(false, Ordering::AcqRel) {
         teardown_never_wanted_flags(base, rvas);
     }
@@ -24564,6 +24829,9 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     FUN_GUN_MODE.store(0, Ordering::Relaxed);
     ONE_HIT_KILL_ACTIVE.store(false, Ordering::Relaxed);
     WEP_DAMAGE_MULT_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+    WEP_DMG_OVERRIDE_WAS_ACTIVE.store(false, Ordering::Relaxed);
+    restore_all_weapon_damage_modes();
+    restore_all_rapid_fire_weapons(rvas);
     VEH_POWER_MULT_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
     VEH_MASS_MULT_BITS.store(1.0f32.to_bits(), Ordering::Release);
     VEH_MASS_ACTIVE.store(false, Ordering::Release);
@@ -28291,7 +28559,178 @@ fn apply_weapon_no_reload(base: u64, rvas: &RvaTable, enable: bool) {
     }
 }
 
-fn apply_weapon_damage_mult(base: u64, rvas: &RvaTable, mult: f32) {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WeaponDamageOverride {
+    Scale(f32),
+    NonLethal(f32),
+}
+
+fn wep_dmg_info_saved_map() -> &'static Mutex<HashMap<usize, f32>> {
+    WEP_DMG_INFO_SAVED_ORIG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Pure `v4.3.2` (`@krishna_palpattuwar`) `CWeaponDamageInfo::Damage` scaler:
+/// guarantees real lethal One-Hit Kill (`>= 10_000.0` when `mult >= 100.0`), clean custom
+/// scaling for Damage Multiplier, and exact non-lethal `1.0` clamp for Tranquilizer Rounds.
+#[inline]
+pub(crate) fn compute_overridden_weapon_damage(orig_dmg: f32, mult: f32, non_lethal: bool) -> f32 {
+    if non_lethal {
+        return 1.0;
+    }
+    let base_dmg = if orig_dmg.is_finite() && orig_dmg > 0.5 {
+        orig_dmg
+    } else {
+        25.0
+    };
+    let m = if mult.is_finite() { mult.clamp(0.1, 1000.0) } else { 1.0 };
+    if m >= 100.0 {
+        (base_dmg * m).clamp(10_000.0, 50_000.0)
+    } else {
+        (base_dmg * m).clamp(1.0, 50_000.0)
+    }
+}
+
+/// Pure `v4.3.2` weapon-holder deref (`cur_wep + wep_item_info_off` -> `item_info + item_info_wep_ptr`,
+/// WITHOUT the extra `+0x10` deref into `sub` where `tbs_min +0x160` lives!):
+/// `CWeaponInfo` `holder` owns `+0x110` (`CAmmoInfo*` / `DamageModes` ptr array) and `+0x118` (`u16` count),
+/// whereas `sub = *(holder + wep_holder_info_off)` owns fire-rate `tbs_min (+0x160)`.
+pub(crate) fn resolve_weapon_holder_from_cur_wep(
+    cur_wep: u64,
+    wep_item_info_off: u64,
+    item_info_wep_ptr: u64,
+) -> Option<usize> {
+    if cur_wep <= 0x10000 || wep_item_info_off == 0 || item_info_wep_ptr == 0 {
+        return None;
+    }
+    let item_info = trainer::safe_read::<u64>((cur_wep + wep_item_info_off) as usize)?;
+    if item_info <= 0x10000 {
+        return None;
+    }
+    let wep_holder = trainer::safe_read::<u64>((item_info + item_info_wep_ptr) as usize)?;
+    (wep_holder > 0x10000).then_some(wep_holder as usize)
+}
+
+fn resolve_active_weapon_info_for_damage(base: u64, rvas: &RvaTable) -> Option<(usize, u64)> {
+    let cur_wep = get_active_weapon_mgr_and_cur(base, rvas)
+        .map(|(_mgr, w)| w)
+        .unwrap_or(0);
+    if let Some(holder) =
+        resolve_weapon_holder_from_cur_wep(cur_wep, rvas.wep_item_info_off, rvas.item_info_wep_ptr)
+    {
+        return Some((holder, cur_wep));
+    }
+    if rvas.fn_get_weapon_info != 0 {
+        let wh = read_local_player_active_weapon_hash(base, rvas);
+        if wh != 0 {
+            let get_info: extern "system" fn(u32) -> u64 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_weapon_info) as usize) };
+            let holder = get_info(wh);
+            if holder > 0x10000 {
+                return Some((holder as usize, cur_wep));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn collect_weapon_damage_info_addrs_ex(wep_holder: usize, cur_wep: u64) -> Vec<usize> {
+    let mut addrs = Vec::new();
+    let push_mode_dmg = |addrs: &mut Vec<usize>, mode: u64| {
+        if mode <= 0x10000 {
+            return;
+        }
+        if let Some(dmg_info) =
+            trainer::safe_read::<u64>((mode + 0x10) as usize).filter(|&p| p > 0x10000)
+        {
+            let dmg_addr = (dmg_info + 0x18) as usize;
+            if !addrs.contains(&dmg_addr) {
+                addrs.push(dmg_addr);
+            }
+        }
+    };
+    if wep_holder > 0x10000 {
+        let count = trainer::safe_read::<u16>(wep_holder + 0x118).unwrap_or(0).min(32);
+        if count > 0
+            && let Some(arr) =
+                trainer::safe_read::<u64>(wep_holder + 0x110).filter(|&p| p > 0x10000)
+        {
+            for i in 0..u64::from(count) {
+                if let Some(mode) =
+                    trainer::safe_read::<u64>((arr + i * 8) as usize).filter(|&p| p > 0x10000)
+                {
+                    push_mode_dmg(&mut addrs, mode);
+                }
+            }
+        }
+    }
+    // Belt-and-suspenders: also include the currently armed `[CWeapon + 0x18]` `CAmmoInfo*` mode.
+    if cur_wep > 0x10000
+        && let Some(active_ammo) =
+            trainer::safe_read::<u64>((cur_wep + 0x18) as usize).filter(|&p| p > 0x10000)
+    {
+        push_mode_dmg(&mut addrs, active_ammo);
+    }
+    addrs
+}
+
+fn restore_all_weapon_damage_modes() {
+    let Ok(mut saved) = wep_dmg_info_saved_map().lock() else {
+        return;
+    };
+    for (addr, orig) in saved.drain() {
+        if addr > 0x10000 && orig.is_finite() {
+            let _ = trainer::safe_write::<f32>(addr, orig);
+        }
+    }
+}
+
+fn apply_active_weapon_damage_modes_override(
+    base: u64,
+    rvas: &RvaTable,
+    mode: WeaponDamageOverride,
+) {
+    let Some((wep_holder, cur_wep)) = resolve_active_weapon_info_for_damage(base, rvas) else {
+        return;
+    };
+    let active_addrs = collect_weapon_damage_info_addrs_ex(wep_holder, cur_wep);
+    if active_addrs.is_empty() {
+        return;
+    }
+    let Ok(mut saved) = wep_dmg_info_saved_map().try_lock() else {
+        return;
+    };
+    // On weapon switch, immediately restore any previously patched weapon's DamageModes!
+    let stale: Vec<(usize, f32)> = saved
+        .iter()
+        .filter(|&(addr, _)| !active_addrs.contains(addr))
+        .map(|(&addr, &orig)| (addr, orig))
+        .collect();
+    for (addr, orig) in stale {
+        if addr > 0x10000 && orig.is_finite() {
+            let _ = trainer::safe_write::<f32>(addr, orig);
+        }
+        saved.remove(&addr);
+    }
+    let (mult, non_lethal) = match mode {
+        WeaponDamageOverride::Scale(m) => (m, false),
+        WeaponDamageOverride::NonLethal(d) => (d, true),
+    };
+    for dmg_addr in active_addrs {
+        let Some(live_dmg) = trainer::safe_read::<f32>(dmg_addr) else {
+            continue;
+        };
+        if !live_dmg.is_finite() || live_dmg < 0.0 || live_dmg > 100_000.0 {
+            continue;
+        }
+        let orig = *saved.entry(dmg_addr).or_insert(live_dmg);
+        let target_dmg = compute_overridden_weapon_damage(orig, mult, non_lethal);
+        if (live_dmg - target_dmg).abs() > 0.01 {
+            let _ = trainer::safe_write::<f32>(dmg_addr, target_dmg);
+        }
+    }
+}
+
+fn apply_weapon_damage_mult_comp_only(base: u64, rvas: &RvaTable, mult: f32) {
     if rvas.fn_get_ped_damage_comp == 0 {
         return;
     }
@@ -28308,6 +28747,18 @@ fn apply_weapon_damage_mult(base: u64, rvas: &RvaTable, mult: f32) {
     let v = mult.clamp(0.1, 1000.0);
     let _ = trainer::safe_write::<f32>((comp + rvas.ped_damage_mult_off) as usize, v);
     let _ = trainer::safe_write::<f32>((comp + rvas.ped_veh_damage_mult_off) as usize, v);
+}
+
+fn apply_weapon_damage_mult(base: u64, rvas: &RvaTable, mult: f32) {
+    let v = mult.clamp(0.1, 1000.0);
+    if (v - 1.0).abs() <= 0.01 {
+        restore_all_weapon_damage_modes();
+    } else {
+        // `v4.3.2` (`@krishna_palpattuwar`): scale real `CWeaponDamageInfo::Damage` (`+0x18`)
+        // across every damage mode of the active weapon with exact `(addr, orig)` save/restore!
+        apply_active_weapon_damage_modes_override(base, rvas, WeaponDamageOverride::Scale(v));
+    }
+    apply_weapon_damage_mult_comp_only(base, rvas, v);
 }
 
 fn spawn_explosion_at(base: u64, rvas: &RvaTable, tag: i32, pos: [f32; 3]) {
@@ -29471,6 +29922,7 @@ pub(crate) fn clear_pending_weapon_grant_and_equip_queues() {
 /// giving pending hand-unequip and detach transactions up to 8 ticks to settle cleanly.
 static PENDING_WEP_REMOVE_RETRY_TICKS: AtomicU32 = AtomicU32::new(0);
 static PENDING_WEP_REMOVE_RETRY_HASH: AtomicU32 = AtomicU32::new(0);
+static PENDING_WEP_REMOVE_RETRY_LOCKER: AtomicBool = AtomicBool::new(false);
 
 fn step_pending_weapon_remove_retry(base: u64, rvas: &RvaTable) {
     let left = PENDING_WEP_REMOVE_RETRY_TICKS.load(Ordering::Relaxed);
@@ -29482,14 +29934,38 @@ fn step_pending_weapon_remove_retry(base: u64, rvas: &RvaTable) {
         return;
     }
     let target_hash = PENDING_WEP_REMOVE_RETRY_HASH.load(Ordering::Relaxed);
+    let incl_locker = PENDING_WEP_REMOVE_RETRY_LOCKER.load(Ordering::Relaxed);
     let is_final = left <= 1;
     if target_hash == 0 {
-        apply_remove_all_weapons_pass(base, rvas, false, is_final);
+        apply_remove_all_weapons_pass(base, rvas, false, is_final, incl_locker);
     } else {
         apply_remove_weapon_hash_pass(base, rvas, target_hash, false);
     }
     if is_final {
         PENDING_WEP_REMOVE_RETRY_HASH.store(0, Ordering::Relaxed);
+        PENDING_WEP_REMOVE_RETRY_LOCKER.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Pure `v4.3.2` (`#ticket-0029`) helper: when `include_locker` is true, allows persistent
+/// safehouse weapon locker / armory inventory IDs from `CInventoryManager` (excluding any
+/// live NPC ped inventory pointer collected from `ped_pool`); otherwise restricts the SwissTable
+/// sweep to `0xC0`/`0xD0` player & trunk inventories.
+#[inline]
+pub(crate) fn should_include_inv_mgr_slot_for_weapon_wipe(
+    inv_id: u32,
+    cand_ptr: u64,
+    include_locker: bool,
+    npc_inv_ptrs: &[u64],
+) -> bool {
+    if cand_ptr <= 0x10000 {
+        return false;
+    }
+    if include_locker {
+        !npc_inv_ptrs.contains(&cand_ptr)
+    } else {
+        let hi_nibble = inv_id & 0xF000_0000;
+        hi_nibble == 0xC000_0000 || hi_nibble == 0xD000_0000
     }
 }
 
@@ -29497,17 +29973,23 @@ fn step_pending_weapon_remove_retry(base: u64, rvas: &RvaTable) {
 /// personal trunk (`inv_get_linked_inv`), active/last vehicle trunk, nearby vehicle trunks (`<= 30 m`)
 /// via BOTH `fn_inv_get_id_from_vehicle` AND direct entity `CInventoryComponent` (`fn_get_ped_inv_alt`
 /// `0x004dd470`), and live `0xC0`/`0xD0` `CInventoryManager` inventories without truncation (`GH #126`).
-fn collect_all_player_weapon_inventories(base: u64, rvas: &RvaTable, ped: u64) -> Vec<u64> {
+fn collect_all_player_weapon_inventories_ex(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    include_locker: bool,
+) -> Vec<u64> {
+    let max_invs = if include_locker { 512usize } else { 256usize };
     let mut invs: Vec<u64> = Vec::with_capacity(64);
-    fn push_inv(invs: &mut Vec<u64>, cand: u64) {
-        if invs.len() < 256
+    let push_inv = |invs: &mut Vec<u64>, cand: u64| {
+        if invs.len() < max_invs
             && cand > 0x10000
             && !invs.contains(&cand)
             && trainer::safe_read::<u64>((cand + 0x10) as usize).is_some_and(|inner| inner > 0x10000)
         {
             invs.push(cand);
         }
-    }
+    };
     let inv_mgr = if rvas.inv_manager != 0 {
         trainer::safe_read::<u64>((base + rvas.inv_manager) as usize).unwrap_or(0)
     } else {
@@ -29526,22 +30008,30 @@ fn collect_all_player_weapon_inventories(base: u64, rvas: &RvaTable, ped: u64) -
             std::mem::transmute((base + rvas.fn_get_ped_inv_alt) as usize)
         });
 
-    let probe_id_and_linked = |invs: &mut Vec<u64>, inv_id: u32| {
+    let mut visited_ids: Vec<u32> = Vec::with_capacity(64);
+    let mut probe_id_and_linked = |invs: &mut Vec<u64>, start_id: u32| {
         let Some(lookup) = lookup_by_id_opt else {
             return;
         };
-        if inv_id == 0 || inv_id == u32::MAX {
-            return;
-        }
-        push_inv(invs, lookup(inv_mgr, inv_id));
-        if (inv_id & 0xFFFF_FF00) == 0xC000_0000 {
-            push_inv(invs, lookup(inv_mgr, inv_id | 0x100));
-        }
-        if let Some(get_linked) = get_linked_opt {
-            let linked = get_linked(inv_id);
-            if linked != 0 && linked != u32::MAX {
-                push_inv(invs, lookup(inv_mgr, linked));
+        let mut cur_id = start_id;
+        let max_hops = if include_locker { 6usize } else { 2usize };
+        for _ in 0..max_hops {
+            if cur_id == 0 || cur_id == u32::MAX || visited_ids.contains(&cur_id) {
+                break;
             }
+            visited_ids.push(cur_id);
+            push_inv(invs, lookup(inv_mgr, cur_id));
+            if (cur_id & 0xFFFF_FF00) == 0xC000_0000 {
+                push_inv(invs, lookup(inv_mgr, cur_id | 0x100));
+            }
+            let Some(get_linked) = get_linked_opt else {
+                break;
+            };
+            let next_id = get_linked(cur_id);
+            if next_id == 0 || next_id == u32::MAX || next_id == cur_id {
+                break;
+            }
+            cur_id = next_id;
         }
     };
 
@@ -29607,8 +30097,37 @@ fn collect_all_player_weapon_inventories(base: u64, rvas: &RvaTable, ped: u64) -
         }
     }
 
+    // Collect live non-player NPC ped inventories when sweeping the full locker registry so we
+    // NEVER disarm world NPCs/cops/bodyguards while sweeping Safehouse Weapon Locker/Armory storage!
+    let mut npc_inv_ptrs: Vec<u64> = Vec::new();
+    if include_locker
+        && let Some(get_alt) = get_ent_inv_alt_opt
+        && rvas.ped_pool != 0
+        && let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+    {
+        for (_, np) in trainer::find_nearby_entities_in_pool(
+            base,
+            rvas,
+            rvas.ped_pool,
+            ppos,
+            250.0,
+            &[ped],
+            256,
+        ) {
+            if let Some(neid) = trainer::safe_read::<u32>((np + rvas.ped_entity_id) as usize)
+                && neid != 0
+            {
+                let ninv = get_alt(neid);
+                if ninv > 0x10000 && !invs.contains(&ninv) && !npc_inv_ptrs.contains(&ninv) {
+                    npc_inv_ptrs.push(ninv);
+                }
+            }
+        }
+    }
+
     // Walk full `CInventoryManager` SwissTable prioritizing ALL `0xC0`/`0xD0` player/trunk
-    // inventories (cap 256 — never truncated at 64 by unrelated ambient/shop inventories!).
+    // inventories — and when `include_locker` is true (`#ticket-0029`), ALSO persistent Safehouse
+    // Weapon Locker / Armory registries + recursive `fn_inv_get_linked_inv` chains!
     if inv_mgr > 0x10000 {
         let mut reader = trainer::FastSafeReader::new();
         if let (Some(groups), Some(table)) = (
@@ -29619,7 +30138,7 @@ fn collect_all_player_weapon_inventories(base: u64, rvas: &RvaTable, ped: u64) -
             && table > 0x10000
         {
             for g in 0..u64::from(groups) {
-                if invs.len() >= 256 {
+                if invs.len() >= max_invs {
                     break;
                 }
                 let g_addr = table + g * 0x110;
@@ -29633,14 +30152,19 @@ fn collect_all_player_weapon_inventories(base: u64, rvas: &RvaTable, ped: u64) -
                     let slot_addr = g_addr + 0x10 + (s as u64) * 0x10;
                     let inv_id = reader.read::<u32>(slot_addr as usize).unwrap_or(0);
                     let cand = reader.read::<u64>((slot_addr + 0x08) as usize).unwrap_or(0);
-                    let hi_nibble = inv_id & 0xF000_0000;
-                    if cand <= 0x10000
-                        || (hi_nibble != 0xC000_0000 && hi_nibble != 0xD000_0000)
-                    {
+                    if !should_include_inv_mgr_slot_for_weapon_wipe(
+                        inv_id,
+                        cand,
+                        include_locker,
+                        &npc_inv_ptrs,
+                    ) {
                         continue;
                     }
                     push_inv(&mut invs, cand);
-                    if invs.len() >= 256 {
+                    if include_locker && inv_id != 0 {
+                        probe_id_and_linked(&mut invs, inv_id);
+                    }
+                    if invs.len() >= max_invs {
                         break;
                     }
                 }
@@ -29649,7 +30173,7 @@ fn collect_all_player_weapon_inventories(base: u64, rvas: &RvaTable, ped: u64) -
     }
 
     for cand in collect_cash_cap_inventories(base, rvas) {
-        if invs.len() >= 256 {
+        if invs.len() >= max_invs {
             break;
         }
         push_inv(&mut invs, cand);
@@ -29964,7 +30488,13 @@ fn apply_pull_trunk_weapons_to_hand(base: u64, rvas: &RvaTable) {
 }
 
 fn apply_remove_all_weapons(base: u64, rvas: &RvaTable) {
-    apply_remove_all_weapons_pass(base, rvas, true, false);
+    PENDING_WEP_REMOVE_RETRY_LOCKER.store(false, Ordering::Relaxed);
+    apply_remove_all_weapons_pass(base, rvas, true, false, false);
+}
+
+fn apply_remove_all_weapons_incl_locker(base: u64, rvas: &RvaTable) {
+    PENDING_WEP_REMOVE_RETRY_LOCKER.store(true, Ordering::Relaxed);
+    apply_remove_all_weapons_pass(base, rvas, true, false, true);
 }
 
 fn unequip_ped_both_hands_to_unarmed(base: u64, rvas: &RvaTable, ped: u64, unarmed_h: u32) {
@@ -30015,6 +30545,7 @@ fn apply_remove_all_weapons_pass(
     rvas: &RvaTable,
     schedule_retry: bool,
     clear_granted_history: bool,
+    include_locker: bool,
 ) {
     // 0a. Drain ALL pending loadout/equip queues FIRST so queued Balanced/Themed loadout weapons
     //     cannot re-grant or re-equip right after `Remove All Weapons` runs (`GH #126` live-gate fix)!
@@ -30075,7 +30606,7 @@ fn apply_remove_all_weapons_pass(
     // Collect ALL player, backup (`0xC000_0106..8`), linked personal trunk (`inv_get_linked_inv`),
     // and nearby vehicle trunk inventories without the 64-entry cap cutting them off (`GH #126`)!
     let primary_inv = read_local_ped_inventory_alt(base, rvas).map(|(_, _, inv)| inv);
-    let invs = collect_all_player_weapon_inventories(base, rvas, ped);
+    let invs = collect_all_player_weapon_inventories_ex(base, rvas, ped, include_locker);
     let inv_mgr = if rvas.inv_manager != 0 {
         trainer::safe_read::<u64>((base + rvas.inv_manager) as usize).unwrap_or(0)
     } else {
@@ -30499,7 +31030,7 @@ fn apply_remove_weapon_hash_pass(
         });
     let guid_reasons: [u32; 5] = [0x518E_5C1C, 0x8F86_DE4F, 0xE4DF_46D5, 0x0665_32DD, reason];
     let primary_inv = read_local_ped_inventory_alt(base, rvas).map(|(_, _, inv)| inv);
-    let invs = collect_all_player_weapon_inventories(base, rvas, ped);
+    let invs = collect_all_player_weapon_inventories_ex(base, rvas, ped, false);
     let mut touched_invs: Vec<u64> = Vec::new();
     let mut removed = 0u32;
 
@@ -30969,7 +31500,7 @@ fn apply_saved_weapon_loadout(base: u64, rvas: &RvaTable) {
     }
 
     // Replace existing weapons cleanly (synchronously, without scheduling a post-grant wipe!).
-    apply_remove_all_weapons_pass(base, rvas, false, true);
+    apply_remove_all_weapons_pass(base, rvas, false, true, false);
     let mut any_added = false;
     if rvas.fn_inv_add_weapon != 0
         && let Some((_ped, _id, inv)) = read_local_ped_inventory_alt(base, rvas)
@@ -31211,15 +31742,17 @@ fn step_auto_weather_cycle(base: u64, rvas: &RvaTable) {
     };
     AUTO_WEATHER_LAST_ID.store(next_id, Ordering::Relaxed);
 
-    // Apply via native `weather_set_now(next_id, 0)` which clears transition timers,
-    // syncs clouds/audio/VFX, writes `prev/next/override`, and cancels stale overrides
-    // while keeping `weather_force_lock = 0` so manual Weather Lock remains respected!
-    if rvas.fn_weather_set_now != 0 && next_id >= 0 {
-        let set_now: extern "system" fn(i32, u32) =
-            unsafe { std::mem::transmute((base + rvas.fn_weather_set_now) as usize) };
-        set_now(next_id, 0);
-    } else {
-        let _ = trainer::direct_set_weather(base, rvas, next_id, false);
+    // `v4.3.2` (`GH #184`): Route through `apply_force_weather_with_precip(..., lock = false)` so
+    // wet presets activate rain/wetness cleanly AND dry presets reset `g_rain_override_vec = [-1; 3]`!
+    if next_id >= 0 {
+        apply_force_weather_with_precip(
+            base,
+            rvas,
+            live_cur_id.unwrap_or(next_id),
+            next_id,
+            1.0,
+            false,
+        );
     }
     // Also align `weather_cycle_idx` if `next_id` appears in `weather_cycle_table` so the engine's
     // natural weather clock advances FROM `next_id` instead of snapping back to the previous slot!
@@ -31240,6 +31773,41 @@ fn step_auto_weather_cycle(base: u64, rvas: &RvaTable) {
                 break;
             }
         }
+    }
+}
+
+/// Pure `v4.3.2` (`GH #145`) watchdog predicate for 1:1 Real-Time (and custom day-cycle) speed lock:
+/// re-enforces `locked_ms` whenever story scripts or sleep/time-skips reset `g_Clock::ms_per_minute`
+/// back to vanilla (`5000 ms/min`), skipping cleanly while paused or inside cutscenes.
+#[inline]
+pub(crate) fn should_reenforce_clock_ms_per_min(
+    locked_ms: u32,
+    live_ms: u32,
+    in_cutscene: bool,
+    clock_paused: bool,
+) -> Option<u32> {
+    if locked_ms == 0 || in_cutscene || clock_paused || live_ms == locked_ms {
+        None
+    } else {
+        Some(locked_ms)
+    }
+}
+
+fn step_clock_ms_per_min_lock(base: u64, rvas: &RvaTable) {
+    let locked_ms = CLOCK_MS_PER_MIN_LOCK.load(Ordering::Acquire);
+    if locked_ms == 0 || rvas.fn_clock_set_ms_per_minute == 0 || rvas.clock_ms_per_minute == 0 {
+        return;
+    }
+    let live_ms = trainer::safe_read::<u32>((base + rvas.clock_ms_per_minute) as usize).unwrap_or(0);
+    let in_cutscene = IN_CUTSCENE_LIVE.load(Ordering::Relaxed);
+    let clock_paused = rvas.clock_pause_flag != 0
+        && (trainer::safe_read::<u8>((base + rvas.clock_pause_flag) as usize).unwrap_or(0) & 1) != 0;
+    if let Some(target_ms) =
+        should_reenforce_clock_ms_per_min(locked_ms, live_ms, in_cutscene, clock_paused)
+    {
+        let f: extern "system" fn(u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_clock_set_ms_per_minute) as usize) };
+        f(target_ms);
     }
 }
 
@@ -32105,25 +32673,41 @@ fn apply_launch_nearby_peds(base: u64, rvas: &RvaTable, radius: f32) {
     }
 }
 
+/// Pure `v4.3.2` (`GH #201`): computes a guaranteed unit orthonormal upright `(right, fwd)` XY
+/// basis for vehicle flip/reset even when a car is nose-down or vertical (`fwd_xy < 0.05`), so
+/// `CVehicle::SetMatrix(bUpdatePhys=1)` NEVER receives a singular zero rotation matrix!
+#[inline]
+pub(crate) fn compute_safe_upright_basis_xy(right: [f32; 3], fwd: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let f_xy = fwd[0].hypot(fwd[1]);
+    if f_xy.is_finite() && f_xy >= 0.05 {
+        let fx = fwd[0] / f_xy;
+        let fy = fwd[1] / f_xy;
+        return ([fy, -fx, 0.0], [fx, fy, 0.0]);
+    }
+    let r_xy = right[0].hypot(right[1]);
+    if r_xy.is_finite() && r_xy >= 0.05 {
+        let rx = right[0] / r_xy;
+        let ry = right[1] / r_xy;
+        return ([rx, ry, 0.0], [-ry, rx, 0.0]);
+    }
+    ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+}
+
 fn apply_flip_vehicle_upright(base: u64, rvas: &RvaTable) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
-    let Some((_r, fwd, _u, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+    let Some((right, fwd, _u, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
         return;
     };
-    let len = fwd[0].hypot(fwd[1]).max(0.001);
-    let fx = fwd[0] / len;
-    let fy = fwd[1] / len;
-    let rx = fy;
-    let ry = -fx;
+    let (safe_right, safe_fwd) = compute_safe_upright_basis_xy(right, fwd);
     pos[2] += 0.80;
     let _ = teleport_entity_native(
         base,
         rvas,
         veh,
         pos,
-        Some(([rx, ry, 0.0], [fx, fy, 0.0])),
+        Some((safe_right, safe_fwd)),
         true,
     );
     if rvas.fn_phys_unfreeze != 0 {
@@ -32131,7 +32715,10 @@ fn apply_flip_vehicle_upright(base: u64, rvas: &RvaTable) {
             unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
         unfreeze(veh);
     }
-    set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -0.5]);
+    // Zero BOTH linear & angular spin atomically so flipped vehicles settle upright without physics NaNs!
+    if !set_entity_vel_and_ang_vel_native(base, rvas, veh, [0.0, 0.0, -0.25], [0.0, 0.0, 0.0]) {
+        set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -0.25]);
+    }
 }
 
 fn apply_delete_current_vehicle(base: u64, rvas: &RvaTable) {
@@ -33732,10 +34319,13 @@ pub(crate) const BANK_EXTRA_UNLOCK_HASHES: [u32; 3] = [
 /// Verified inventory child slot hash (`slotid_currency_cash_container`) inside `bank_checking`,
 /// `bank_savings`, and `currency_container_wallet` where bank cash-tier items reside.
 const SLOTID_CURRENCY_CASH_CONTAINER: u32 = 0x58dd_14da;
-/// Verified Tier-1 Checking account capacity child item (`$5,000` leaf `0x5a709045`) from `inv_catalog_db`.
-const BANK_CHECKING_TIER1_ITEM: u32 = 0xd087_f6e2;
-/// Verified Tier-1 Savings account capacity child items (`$5,000` leaf `0x937a1270`, real Ch1 item `0xcfefdcf1` first!).
-const BANK_SAVINGS_TIER1_ITEMS: [u32; 2] = [0xcfef_dcf1, 0x2a94_93cc];
+/// Verified Tier-1 Story Checking capacity child item (`0x26457c8e`) from `inv_catalog_db`.
+const BANK_CHECKING_TIER1_ITEM: u32 = 0x2645_7c8e;
+/// Verified Tier-1 Story Savings capacity child item (`0xcfefdcf1`, `$5,000` leaf `0x937a1270`).
+const BANK_SAVINGS_TIER1_ITEMS: [u32; 1] = [0xcfef_dcf1];
+/// Legacy alternate/duplicate bank tier-1 items detected & losslessly merged ONLY by `Repair BuckMe Accounts`.
+const LEGACY_DUP_CHECKING_ITEM: u32 = 0xd087_f6e2;
+const LEGACY_DUP_SAVINGS_ITEM: u32 = 0x2a94_93cc;
 
 /// Pure `v4.1.1` (RE-1A): Preserves ALL existing `CUnlockManager` flag bits (`0x01`/`0x08`/`0x10`/`0x80`)
 /// instead of raw `0x06` overwrite!
@@ -33866,6 +34456,7 @@ fn set_unlock_entry_flags_preserving(
 /// Pure `v4.1.1` (RE-1C): Computes the EXACT master `CapOverrideObserver` (`inv+0x168/+0x170`) budget
 /// as the sum of the live `CURRENCY_CASH` override leaves in `inv+0x178/+0x180`, so `CapOverrideApply`
 /// (`0x02ec8730`) finishes with `rem == 0` instead of dumping `$225M-$425M` leftover into `entries[0]`!
+#[cfg(test)]
 pub(crate) fn compute_exact_master_cash_override_budget(
     leaf_hashes: &[u32],
     cash_target: i64,
@@ -33938,7 +34529,12 @@ fn compute_inv_exact_master_cash_budget(
             }
         }
     }
-    compute_exact_master_cash_override_budget(&leaves, cash_target, savings_target, extra_leaves)
+    compute_exact_master_cash_override_budget_tier_safe(
+        &leaves,
+        cash_target,
+        savings_target,
+        extra_leaves,
+    )
 }
 
 fn query_inv_currency_balance(base: u64, rvas: &RvaTable, inv: u64, slot_hash: u32) -> i64 {
@@ -35515,6 +36111,125 @@ pub(crate) fn target_cap_for_cash_leaf(leaf_slot_hash: u32, cash_target: i64, sa
     }
 }
 
+/// Pure `v4.3.2` tier-safe selector: when `savings_target == 0` (no explicit Savings Cap override),
+/// preserves each Phone Savings leaf's exact vanilla tier cap (`$5k / $95k / $400k / $500k / $1M`)
+/// so unlocking Pocket/Checking cash caps NEVER inflates Tier-1 Savings (`0x937A1270`) to `$25M`!
+#[inline]
+pub(crate) fn target_cap_for_cash_leaf_tier_safe(
+    leaf_slot_hash: u32,
+    cash_target: i64,
+    savings_target: i64,
+) -> i64 {
+    if SAVINGS_CASH_LEAF_SLOTS.contains(&leaf_slot_hash) {
+        if savings_target > 0 {
+            savings_target
+        } else {
+            vanilla_cash_leaf_cap(leaf_slot_hash)
+                .filter(|&v| v > 0)
+                .unwrap_or(cash_target)
+        }
+    } else {
+        cash_target
+    }
+}
+
+/// Tier-safe variant of `compute_exact_master_cash_override_budget` matching `target_cap_for_cash_leaf_tier_safe`.
+pub(crate) fn compute_exact_master_cash_override_budget_tier_safe(
+    leaf_hashes: &[u32],
+    cash_target: i64,
+    savings_target: i64,
+    extra_leaves: usize,
+) -> Option<i64> {
+    let total_leaves = leaf_hashes.len().saturating_add(extra_leaves);
+    if total_leaves == 0 {
+        return None;
+    }
+    let mut sum = 0i64;
+    for &lh in leaf_hashes {
+        let t = target_cap_for_cash_leaf_tier_safe(lh, cash_target, savings_target)
+            .clamp(crate::config::CUSTOM_CASH_CAP_MIN, CASH_CAP_UNLOCKED_I64);
+        sum = sum.saturating_add(t);
+    }
+    if extra_leaves > 0 {
+        let per_extra = cash_target
+            .max(savings_target)
+            .clamp(crate::config::CUSTOM_CASH_CAP_MIN, CASH_CAP_UNLOCKED_I64);
+        sum = sum.saturating_add(per_extra.saturating_mul(extra_leaves as i64));
+    }
+    Some(sum.clamp(crate::config::CUSTOM_CASH_CAP_MIN, CASH_MASTER_OVERRIDE_MAX_I64))
+}
+
+/// Pure `v4.3.2` Savings deposit planner: splits `amount` across unlocked Savings tiers
+/// (`(slot_h, cur_qty, tier_cap)`), capping each tier deposit strictly by `(tier_cap - cur_qty).max(0)`
+/// so Savings Tier 1 (`$5k`) NEVER receives an overflowing deposit!
+pub(crate) fn plan_savings_tier_deposits(
+    mut amount: i64,
+    tiers: &[(u32, i64, i64)],
+) -> Vec<(usize, i64)> {
+    let mut out = Vec::new();
+    if amount <= 0 {
+        return out;
+    }
+    for (idx, &(_, cur_qty, tier_cap)) in tiers.iter().enumerate() {
+        if amount <= 0 {
+            break;
+        }
+        if tier_cap <= 0 {
+            continue;
+        }
+        let headroom = tier_cap.saturating_sub(cur_qty.max(0));
+        if headroom > 0 {
+            let take = amount.min(headroom);
+            out.push((idx, take));
+            amount = amount.saturating_sub(take);
+        }
+    }
+    out
+}
+
+/// Pure `v4.3.2` lossless Savings tier rebalancer: trims any over-cap Savings tier stack down to its
+/// vanilla tier cap (`$5k / $95k / $400k / $500k / $1M`), spills the excess into subsequent unlocked
+/// Savings tiers that have headroom, and returns `(updated_tier_qtys, leftover_to_pocket_cash)`
+/// with `$0` lost!
+pub(crate) fn plan_savings_tier_rebalance(stacks: &[(u32, i64)]) -> (Vec<(usize, i64)>, i64) {
+    let mut qtys: Vec<i64> = stacks.iter().map(|&(_, q)| q.max(0)).collect();
+    let caps: Vec<i64> = stacks
+        .iter()
+        .map(|&(slot_h, _)| {
+            vanilla_cash_leaf_cap(slot_h)
+                .filter(|&v| v > 0)
+                .unwrap_or(5_000)
+        })
+        .collect();
+    let mut overflow = 0i64;
+    for i in 0..qtys.len() {
+        if qtys[i] > caps[i] {
+            overflow = overflow.saturating_add(qtys[i] - caps[i]);
+            qtys[i] = caps[i];
+        }
+    }
+    if overflow > 0 {
+        for i in 0..qtys.len() {
+            if overflow <= 0 {
+                break;
+            }
+            let headroom = caps[i].saturating_sub(qtys[i]);
+            if headroom > 0 {
+                let take = overflow.min(headroom);
+                qtys[i] = qtys[i].saturating_add(take);
+                overflow = overflow.saturating_sub(take);
+            }
+        }
+    }
+    let mut changed = Vec::new();
+    for (i, &new_q) in qtys.iter().enumerate() {
+        if new_q != stacks[i].1 {
+            changed.push((i, new_q));
+        }
+    }
+    (changed, overflow)
+}
+
 /// Pure non-shrinking cap computation (`v3.3.4`, `#39`):
 /// - Never mutates `<= 0` (including `-1` unlimited slots).
 /// - Clamps legacy `$2B` overflowed caps (`cur > max_safe`) safely down to `target`.
@@ -36199,6 +36914,237 @@ fn apply_repair_overflowed_cash_caps(base: u64, rvas: &RvaTable) -> u32 {
     fixed
 }
 
+/// Explicit-click `Repair BuckMe Accounts` (`v4.3.2`):
+/// 1. Scans each primary Story protagonist inventory (`0xc000_0002` / `0xc000_0003`) for legacy
+///    duplicate Checking (`0xd087_f6e2`) / Savings (`0x2a94_93cc`) tier containers alongside real
+///    Story Checking (`0x2645_7c8e`) / Savings (`0xcfef_dcf1`) containers, removing duplicate
+///    containers and crediting every single dollar of their child cash stacks losslessly to Pocket!
+/// 2. Rebalances any over-cap Savings tier stacks (`0x937A1270`..`0x3AFC3978`) down to their exact
+///    vanilla tier caps (`$5k / $95k / $400k / $500k / $1M`), spilling excess into subsequent
+///    unlocked Savings tiers and crediting any remaining surplus to Pocket (`$0` lost!).
+/// 3. Restores static vanilla Savings tier caps (when no explicit custom Savings Cap is set),
+///    runs `apply_repair_overflowed_cash_caps`, and publishes Phone Banking UI balances cleanly!
+fn apply_repair_buckme_accounts(base: u64, rvas: &RvaTable) -> u32 {
+    if base <= 0x10000 || rvas.currency_cash_hash == 0 {
+        return 0;
+    }
+    let invs = collect_cash_cap_inventories(base, rvas);
+    if invs.is_empty() {
+        return 0;
+    }
+    let primary_inv = invs[0];
+    let reason = if rvas.add_item_reason != 0 {
+        rvas.add_item_reason
+    } else {
+        0x26a8_a803
+    };
+    let invalid_tx = if rvas.inv_invalid_tx_id != 0 {
+        trainer::safe_read::<u32>((base + rvas.inv_invalid_tx_id) as usize).unwrap_or(0)
+    } else {
+        0
+    };
+    let rem_guid_opt: Option<extern "system" fn(u64, *mut u32, *const [u64; 2], i64, u32)> =
+        (rvas.fn_inv_remove_item_by_guid != 0).then(|| unsafe {
+            std::mem::transmute((base + rvas.fn_inv_remove_item_by_guid) as usize)
+        });
+    let mut ops = 0u32;
+    let mut total_rescued_cash = 0i64;
+
+    for &inv in &invs {
+        if !is_primary_protagonist_bank_inv(inv, primary_inv) {
+            continue;
+        }
+        // 1. Detect legacy duplicate Checking/Savings tier containers (`0xd087_f6e2`, `0x2a94_93cc`)
+        //    when the real Story container (`0x2645_7c8e`, `0xcfef_dcf1`) is also present.
+        let mut reader = trainer::FastSafeReader::new();
+        let mut has_real_chk = false;
+        let mut has_real_sav = false;
+        let mut dup_chk_containers: Vec<(u64, [u64; 2])> = Vec::new();
+        let mut dup_sav_containers: Vec<(u64, [u64; 2])> = Vec::new();
+        let mut all_cash_nodes: Vec<(u64, [u64; 2], i64)> = Vec::new();
+        if let Some(inner) = reader.read::<u64>((inv + 0x10) as usize).filter(|&p| p > 0x10000)
+            && let (Some(groups), Some(table)) = (
+                reader.read::<u32>((inner + 0x60) as usize),
+                reader.read::<u64>((inner + 0x68) as usize),
+            )
+            && groups > 0
+            && groups <= 4096
+            && table > 0x10000
+        {
+            for g in 0..u64::from(groups) {
+                let ga = table + g * 0x190;
+                let Some(ctrl) = reader.read::<[u8; 16]>(ga as usize) else {
+                    break;
+                };
+                for (s, &c) in ctrl.iter().enumerate() {
+                    if (c & 0x80) != 0 {
+                        continue;
+                    }
+                    let sa = ga + 0x10 + (s as u64) * 0x18;
+                    let guid = reader.read::<[u64; 2]>(sa as usize).unwrap_or([0, 0]);
+                    let Some(item_ptr) = reader
+                        .read::<u64>((sa + 0x10) as usize)
+                        .filter(|&p| p > 0x10000)
+                    else {
+                        continue;
+                    };
+                    for off in [0x38u64, 0x78u64] {
+                        let Some(info) = reader
+                            .read::<u64>((item_ptr + off) as usize)
+                            .filter(|&p| p > 0x10000)
+                        else {
+                            continue;
+                        };
+                        let h1 = reader.read::<u32>((info + 0x08) as usize).unwrap_or(0);
+                        let h2 = reader.read::<u32>((info + 0x20) as usize).unwrap_or(0);
+                        if h1 == BANK_CHECKING_TIER1_ITEM || h2 == BANK_CHECKING_TIER1_ITEM {
+                            has_real_chk = true;
+                        }
+                        if h1 == BANK_SAVINGS_TIER1_ITEMS[0] || h2 == BANK_SAVINGS_TIER1_ITEMS[0] {
+                            has_real_sav = true;
+                        }
+                        if (h1 == LEGACY_DUP_CHECKING_ITEM || h2 == LEGACY_DUP_CHECKING_ITEM)
+                            && (guid[0] != 0 || guid[1] != 0)
+                            && !dup_chk_containers.iter().any(|&(p, _)| p == item_ptr)
+                        {
+                            dup_chk_containers.push((item_ptr, guid));
+                        }
+                        if (h1 == LEGACY_DUP_SAVINGS_ITEM || h2 == LEGACY_DUP_SAVINGS_ITEM)
+                            && (guid[0] != 0 || guid[1] != 0)
+                            && !dup_sav_containers.iter().any(|&(p, _)| p == item_ptr)
+                        {
+                            dup_sav_containers.push((item_ptr, guid));
+                        }
+                        if (h1 == rvas.currency_cash_hash || h2 == rvas.currency_cash_hash)
+                            && !all_cash_nodes.iter().any(|&(p, _, _)| p == item_ptr)
+                        {
+                            let qty = reader.read::<i64>((item_ptr + 0x18) as usize).unwrap_or(0);
+                            all_cash_nodes.push((item_ptr, guid, qty));
+                        }
+                    }
+                }
+            }
+            let mut to_remove_containers: Vec<(u64, [u64; 2])> = Vec::new();
+            if has_real_chk {
+                to_remove_containers.extend(dup_chk_containers);
+            }
+            if has_real_sav {
+                to_remove_containers.extend(dup_sav_containers);
+            }
+            if let Some(rem_guid) = rem_guid_opt
+                && !to_remove_containers.is_empty()
+            {
+                for &(dup_ptr, dup_guid) in &to_remove_containers {
+                    // Rescue and remove any child cash stacks parented under this duplicate container first.
+                    for &(cash_ptr, cash_guid, qty) in &all_cash_nodes {
+                        let mut cur = cash_ptr;
+                        let mut under_dup = false;
+                        for _ in 0..6 {
+                            let Some(parent) = reader
+                                .read::<u64>((cur + 0x30) as usize)
+                                .filter(|&p| p > 0x10000 && p != cur)
+                            else {
+                                break;
+                            };
+                            if parent == dup_ptr {
+                                under_dup = true;
+                                break;
+                            }
+                            cur = parent;
+                        }
+                        if under_dup {
+                            if qty > 0 {
+                                total_rescued_cash = total_rescued_cash.saturating_add(qty);
+                            }
+                            if cash_guid[0] != 0 || cash_guid[1] != 0 {
+                                let mut tx = 0u32;
+                                rem_guid(inv, &mut tx, &cash_guid, qty.max(1), reason);
+                                if is_valid_inv_tx(tx, invalid_tx) {
+                                    ops = ops.saturating_add(1);
+                                }
+                            }
+                        }
+                    }
+                    let mut tx = 0u32;
+                    rem_guid(inv, &mut tx, &dup_guid, 1, reason);
+                    if is_valid_inv_tx(tx, invalid_tx) {
+                        ops = ops.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        // 2. Rebalance any over-cap Savings tier stacks losslessly across unlocked Savings tiers,
+        //    spilling any excess into Pocket Cash (`$0` lost!).
+        if savings_cap_target() == 0 {
+            let mut sav_stacks = locate_primary_account_cash_stacks(base, rvas, inv, 2);
+            sav_stacks.sort_by_key(|s| {
+                SAVINGS_CASH_LEAF_SLOTS
+                    .iter()
+                    .position(|&h| h == s.slot_h)
+                    .unwrap_or(SAVINGS_CASH_LEAF_SLOTS.len())
+            });
+            let pairs: Vec<(u32, i64)> = sav_stacks
+                .iter()
+                .map(|s| (s.slot_h, s.cur_val))
+                .collect();
+            let (updates, leftover) = plan_savings_tier_rebalance(&pairs);
+            for (idx, new_qty) in updates {
+                if let Some(st) = sav_stacks.get(idx)
+                    && st.item_ptr > 0x10000
+                    && trainer::safe_write::<i64>((st.item_ptr + 0x18) as usize, new_qty)
+                {
+                    ops = ops.saturating_add(1);
+                }
+            }
+            if leftover > 0 {
+                total_rescued_cash = total_rescued_cash.saturating_add(leftover);
+            }
+        }
+    }
+
+    // 3. Losslessly credit any rescued duplicate-container or Savings-overflow cash to Pocket Cash!
+    if total_rescued_cash > 0 {
+        let pocket_stacks = locate_primary_account_cash_stacks(base, rvas, primary_inv, 0);
+        if let Some(first_pocket) = pocket_stacks.first()
+            && first_pocket.item_ptr > 0x10000
+            && let Some(cur_pocket) =
+                trainer::safe_read::<i64>((first_pocket.item_ptr + 0x18) as usize)
+        {
+            let next_pocket = cur_pocket
+                .saturating_add(total_rescued_cash)
+                .min(DIRECT_STACK_CASH_MAX_UNLOCKED);
+            if next_pocket > cur_pocket
+                && trainer::safe_write::<i64>((first_pocket.item_ptr + 0x18) as usize, next_pocket)
+            {
+                ops = ops.saturating_add(1);
+            }
+        } else {
+            apply_add_story_cash_account_inner(
+                base,
+                rvas,
+                total_rescued_cash,
+                0,
+                total_rescued_cash,
+                false,
+            );
+            ops = ops.saturating_add(1);
+        }
+    }
+
+    // 4. Restore static vanilla Savings caps if no custom Savings cap is set, then run cap repair & UI refresh.
+    if savings_cap_target() == 0 {
+        restore_vanilla_cash_leaf_table(base, rvas, &invs);
+    }
+    ops = ops.saturating_add(apply_repair_overflowed_cash_caps(base, rvas));
+    if primary_inv > 0x10000 {
+        publish_phone_bank_ui(base, rvas, primary_inv);
+    }
+    refresh_cash_balances(base, rvas);
+    log_buckme_diag_snapshot(base, rvas, "RepairBuckMeAccounts");
+    ops
+}
+
 /// Cap #2 Master `CapOverrideObserver` SwissTable (`inv+0x168` groups, `inv+0x170` table, stride
 /// `0x110`, 16 slots/group, entry stride `0x10`: `+0x00 u32 item_hash`, `+0x08 i64 cap`):
 /// Patched & backed up alongside `inv+0x178/+0x180` so container add/remove events NEVER regenerate
@@ -36297,7 +37243,8 @@ pub(crate) fn set_cap2_inv_override_table_ex(
                     let entry_base = entries + k * 0x20;
                     let leaf_h = reader.read::<u32>((entry_base + 0x10) as usize).unwrap_or(0);
                     live_leaves.push(leaf_h);
-                    let eff_target = target_cap_for_cash_leaf(leaf_h, cash_target, savings_target);
+                    let eff_target =
+                        target_cap_for_cash_leaf_tier_safe(leaf_h, cash_target, savings_target);
                     let val_addr = (entry_base + 0x18) as usize;
                     // `#1438` Fix 2: rescue stale `-1` entries on known FINITE cash leaves while
                     // NEVER mutating the 3 vanilla `-1` unlimited leaves (`0xce548cf5`/`0x8cb0ee3f`/`0x89b0cc4e`)!
@@ -36327,9 +37274,12 @@ pub(crate) fn set_cap2_inv_override_table_ex(
             }
         }
     }
-    if let Some(exact_budget) =
-        compute_exact_master_cash_override_budget(&live_leaves, cash_target, savings_target, 0)
-    {
+    if let Some(exact_budget) = compute_exact_master_cash_override_budget_tier_safe(
+        &live_leaves,
+        cash_target,
+        savings_target,
+        0,
+    ) {
         raised += set_cap2_inv_master_override_table(inv, currency_cash_hash, exact_budget);
     }
     raised
@@ -36371,7 +37321,8 @@ pub(crate) fn set_cap2_catalog_item_info_ex(
         if leaf_h != 0 && !leaf_hashes.contains(&leaf_h) {
             leaf_hashes.push(leaf_h);
         }
-        let eff_target = target_cap_for_cash_leaf(leaf_h, cash_target, savings_target);
+        let eff_target =
+            target_cap_for_cash_leaf_tier_safe(leaf_h, cash_target, savings_target);
         if backup_and_set_cap_i64(0, entry_addr, eff_target) {
             raised += 1;
         }
@@ -36556,7 +37507,7 @@ fn set_cap3_all_cash_containers(
                 if !cash_leaf_hashes.contains(&slot_h) {
                     continue;
                 }
-                let eff_t = target_cap_for_cash_leaf(slot_h, cash_target, savings_target)
+                let eff_t = target_cap_for_cash_leaf_tier_safe(slot_h, cash_target, savings_target)
                     .clamp(crate::config::CUSTOM_CASH_CAP_MIN, i64::from(CASH_CAP_UNLOCKED_I32))
                     as i32;
                 if backup_and_set_cap_i32(0, entry_addr + 0x08, eff_t) {
@@ -36618,7 +37569,7 @@ fn set_cap3_catalog_db_cash_containers(
             if !cash_leaf_hashes.contains(&slot_h) {
                 continue;
             }
-            let eff_t = target_cap_for_cash_leaf(slot_h, cash_target, savings_target)
+            let eff_t = target_cap_for_cash_leaf_tier_safe(slot_h, cash_target, savings_target)
                 .clamp(crate::config::CUSTOM_CASH_CAP_MIN, i64::from(CASH_CAP_UNLOCKED_I32))
                 as i32;
             if backup_and_set_cap_i32(0, entry_addr + 0x08, eff_t) {
@@ -36815,7 +37766,7 @@ fn ensure_cash_caps_set_to_ex(
                             trainer::safe_read::<[u8; 16]>(entry_addr).unwrap_or([0u8; 16]);
                         let leaf_h = trainer::safe_read::<u32>(entry_addr + 0x30).unwrap_or(0);
                         if leaf_h != 0 && p_guid.iter().any(|&b| b != 0) {
-                            let eff32 = target_cap_for_cash_leaf(leaf_h, cash64, sav64)
+                            let eff32 = target_cap_for_cash_leaf_tier_safe(leaf_h, cash64, sav64)
                                 .clamp(
                                     crate::config::CUSTOM_CASH_CAP_MIN,
                                     i64::from(CASH_CAP_UNLOCKED_I32),
@@ -36861,18 +37812,8 @@ fn restore_vanilla_cash_leaf_table(base: u64, rvas: &RvaTable, invs: &[u64]) {
     if rvas.currency_cash_hash == 0 {
         return;
     }
-    // `GH #112`: Compute live balances across all accounts so restoring vanilla caps on toggle-OFF
-    // NEVER clamps any cap below the player's current balance and blocks payments/transfers!
-    let live_balance_floor = invs
-        .iter()
-        .flat_map(|&inv| {
-            [
-                query_inv_currency_balance(base, rvas, inv, rvas.cash_pocket_slot),
-                query_inv_currency_balance(base, rvas, inv, rvas.cash_wallet_slot),
-                query_inv_currency_balance(base, rvas, inv, rvas.cash_atm_alt_slot),
-            ]
-        })
-        .fold(0i64, i64::max);
+    // `v4.3.2`: Write exact static per-leaf vanilla caps from `VANILLA_CASH_LEAF_CAPS` without
+    // cross-account `live_balance_floor` inflation (so Pocket Cash never inflates Checking/Savings!).
     if base > 0x10000 && rvas.inv_catalog_db != 0 && rvas.fn_inv_lookup_catalog_item != 0 {
         if let Some(cat_db) = trainer::safe_read::<u64>((base + rvas.inv_catalog_db) as usize)
             && cat_db > 0x10000
@@ -36894,7 +37835,7 @@ fn restore_vanilla_cash_leaf_table(base: u64, rvas: &RvaTable, invs: &[u64]) {
                         && let Some(van) = vanilla_cash_leaf_cap(lh)
                         && van > 0
                     {
-                        let safe_van = van.max(live_balance_floor).min(CASH_CAP_UNLOCKED_I64);
+                        let safe_van = van.min(CASH_CAP_UNLOCKED_I64);
                         if trainer::safe_read::<i64>(ea) != Some(safe_van) {
                             let _ = trainer::safe_write::<i64>(ea, safe_van);
                         }
@@ -38247,16 +39188,47 @@ fn apply_add_story_cash_account_inner(
         }
     }
 
-    let stacks = locate_primary_account_cash_stacks(base, rvas, primary_inv, account);
+    let mut stacks = locate_primary_account_cash_stacks(base, rvas, primary_inv, account);
+    if account == 2 {
+        stacks.sort_by_key(|s| {
+            SAVINGS_CASH_LEAF_SLOTS
+                .iter()
+                .position(|&h| h == s.slot_h)
+                .unwrap_or(SAVINGS_CASH_LEAF_SLOTS.len())
+        });
+    }
 
     // Tier 2: Only if Tier 1 returned None (e.g. FindSlotsForItem returned avails=[]!) — submit
     // direct existing-stack (parent_guid, slot_h, existing_item_guid) AddItemTransaction.
-    if tx_res.is_none()
-        && let Some(first_stack) = stacks.first()
-        && let Some(tx2) = try_add_cash_direct_guid(base, rvas, primary_inv, first_stack, clamped_add)
-    {
-        tx_res = Some(tx2);
-        tier_used = "t2_direct_guid_tx";
+    // For Phone Savings (`account == 2`) without a custom Savings cap override, split deposits
+    // strictly across unlocked Savings tiers by each tier's vanilla cap (`$5k/$95k/$400k/$500k/$1M`)!
+    if tx_res.is_none() {
+        if account == 2 && savings_cap_target() == 0 && !stacks.is_empty() {
+            let tiers: Vec<(u32, i64, i64)> = stacks
+                .iter()
+                .map(|s| {
+                    let cap = vanilla_cash_leaf_cap(s.slot_h)
+                        .filter(|&v| v > 0)
+                        .unwrap_or(5_000);
+                    (s.slot_h, s.cur_val, cap)
+                })
+                .collect();
+            for (idx, dep_amt) in plan_savings_tier_deposits(clamped_add, &tiers) {
+                if let Some(st) = stacks.get(idx)
+                    && let Some(tx2) =
+                        try_add_cash_direct_guid(base, rvas, primary_inv, st, dep_amt)
+                {
+                    tx_res = Some(tx2);
+                    tier_used = "t2_savings_tiers_tx";
+                }
+            }
+        } else if let Some(first_stack) = stacks.first()
+            && let Some(tx2) =
+                try_add_cash_direct_guid(base, rvas, primary_inv, first_stack, clamped_add)
+        {
+            tx_res = Some(tx2);
+            tier_used = "t2_direct_guid_tx";
+        }
     }
 
     // Tier 3a: Only if Tier 1 & Tier 2 returned None and Pocket is empty ($0, no stack yet) —
@@ -38290,6 +39262,38 @@ fn apply_add_story_cash_account_inner(
                 deadline_tick: now_tick.saturating_add(14),
             });
             PENDING_CASH_ADD_ACTIVE.store(true, Ordering::Release);
+        }
+    } else if account == 2 && savings_cap_target() == 0 && !stacks.is_empty() {
+        let tiers: Vec<(u32, i64, i64)> = stacks
+            .iter()
+            .map(|s| {
+                let cap = vanilla_cash_leaf_cap(s.slot_h)
+                    .filter(|&v| v > 0)
+                    .unwrap_or(5_000);
+                (s.slot_h, s.cur_val, cap)
+            })
+            .collect();
+        let mut wrote_any = false;
+        for (idx, dep_amt) in plan_savings_tier_deposits(clamped_add, &tiers) {
+            if let Some(st) = stacks.get(idx)
+                && try_add_cash_first_stack_delta(
+                    base,
+                    rvas,
+                    primary_inv,
+                    st,
+                    dep_amt,
+                    st.cur_val,
+                    tiers[idx].2,
+                    false,
+                )
+                .is_some()
+            {
+                wrote_any = true;
+            }
+        }
+        if wrote_any {
+            cur_after = read_account_cash_balance(base, rvas, &invs, account);
+            tier_used = "t3_savings_tiers_delta";
         }
     } else if let Some(first_stack) = stacks.first()
         && try_add_cash_first_stack_delta(
@@ -39365,7 +40369,7 @@ fn start_ped_spawn_full(
             0
         };
         if has_loaded(&token) != 0 {
-            finish_ped_spawn_now(
+            let spawned = finish_ped_spawn_now(
                 base,
                 rvas,
                 hash64,
@@ -39378,7 +40382,7 @@ fn start_ped_spawn_full(
                 escort_seat,
                 preview_gen,
             );
-            pin_or_release_ped_token(base, rvas, role, &mut token);
+            pin_or_release_ped_token(base, rvas, role, spawned, &mut token);
         } else if let Ok(mut p) = PENDING_PED_SPAWN.try_lock() {
             *p = Some(PendingPedSpawn {
                 hash64,
@@ -39406,7 +40410,7 @@ fn start_ped_spawn_full(
         } else {
             0
         };
-        finish_ped_spawn_now(
+        let spawned = finish_ped_spawn_now(
             base,
             rvas,
             hash64,
@@ -39419,6 +40423,8 @@ fn start_ped_spawn_full(
             escort_seat,
             preview_gen,
         );
+        let mut zero_tok = 0u32;
+        pin_or_release_ped_token(base, rvas, role, spawned, &mut zero_tok);
     }
 }
 
@@ -39477,7 +40483,7 @@ fn step_pending_ped_spawn(base: u64, rvas: &RvaTable) {
         unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
     if has_loaded(&job.token) != 0 {
         let model_id = resolve_model_id_any(base, rvas, job.hash64);
-        finish_ped_spawn_now(
+        let spawned = finish_ped_spawn_now(
             base,
             rvas,
             job.hash64,
@@ -39490,7 +40496,7 @@ fn step_pending_ped_spawn(base: u64, rvas: &RvaTable) {
             job.escort_seat,
             job.preview_gen,
         );
-        pin_or_release_ped_token(base, rvas, job.role, &mut job.token);
+        pin_or_release_ped_token(base, rvas, job.role, spawned, &mut job.token);
         HAS_PENDING_PED.store(false, Ordering::Relaxed);
     } else {
         job.retries_left -= 1;
@@ -39529,13 +40535,9 @@ fn finish_ped_spawn_now(
     offset_override: Option<[f32; 3]>,
     escort_seat: Option<(u64, i32)>,
     preview_gen: u64,
-) {
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    let Some((right, fwd, up, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
-        return;
-    };
+) -> Option<u64> {
+    let ped = read_local_ped(base, rvas)?;
+    let (right, fwd, up, pos) = trainer::read_entity_basis_and_pos(ped, rvas)?;
     // Prefer camera horizontal look basis so spawned Bodyguards/Attackers/Clones ALWAYS materialize
     // directly in front of what the player is looking at (never hidden behind the 3rd-person camera!).
     let (aim_right, aim_fwd) = trainer::read_camera_mat34(base, rvas)
@@ -39595,7 +40597,7 @@ fn finish_ped_spawn_now(
         PERM_SKIN_IN_MENYOO_RESTORE.store(false, Ordering::Release);
     }
     if new_ped < 0x10000 {
-        return;
+        return None;
     }
     if rvas.fn_set_ped_random_variation != 0 {
         let rand_var: extern "system" fn(u64, u32, u32) =
@@ -39938,12 +40940,12 @@ fn finish_ped_spawn_now(
                 *g = None;
             }
         }
-        return;
+        return Some(new_ped);
     }
 
     if role == 10 {
         apply_spooner_preview_entity_ready(base, rvas, 2, hash64, new_ped, preview_gen);
-        return;
+        return Some(new_ped);
     }
 
     configure_ped_role(base, rvas, new_ped, role, weapon_hash32, invincible);
@@ -40003,7 +41005,7 @@ fn finish_ped_spawn_now(
                 );
             }
         }
-        return;
+        return Some(new_ped);
     }
     if add_to_spooner {
         if role == 0 {
@@ -40036,6 +41038,7 @@ fn finish_ped_spawn_now(
             sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
         }
     }
+    Some(new_ped)
 }
 
 /// Reads the live `CVehicle*` pointer that ANY ped (`CPed*`) is currently seated inside via
@@ -40821,9 +41824,20 @@ fn step_ped_squad_ai(base: u64, rvas: &RvaTable, follow_player: bool) {
     };
     if bgs.is_empty() && atks.is_empty() {
         LAST_BG_PLAYER_VEH.store(0, Ordering::Relaxed);
+        if let Ok(mut sr) = SQUAD_METAPED_RETRIES.try_lock() {
+            sr.clear();
+        }
         let cur = LOOP_MASK.load(Ordering::Relaxed);
         LOOP_MASK.store(cur & !LOOP_PED_SQUAD_AI, Ordering::Release);
         return;
+    }
+    // `v4.3.2` (`GH #187`): Bounded MetaPed visibility guarantee for Bodyguards & Attackers —
+    // if `draw_handler == 0` or `active_oh == 0`, retry outfit stream + alpha reset up to 5x!
+    if let Ok(mut sr) = SQUAD_METAPED_RETRIES.try_lock() {
+        sr.retain(|(p, _)| bgs.contains(p) || atks.contains(p));
+    }
+    for &squad_ped in bgs.iter().chain(atks.iter()) {
+        retry_squad_ped_visibility_bounded(base, rvas, squad_ped);
     }
     // Even if `LOOP_BODYGUARD_FOLLOW` is OFF, let spawned bodyguards ride in vehicles with the player!
     if !follow_player && !bgs.is_empty() {
@@ -42156,6 +43170,139 @@ fn spawn_placed_prop_with_spec(
 // ---------------------------------------------------------------------------
 // Schema v8.0 GTA Exclusive Systems & Classic Menyoo Live Helpers
 // ---------------------------------------------------------------------------
+
+// Active-only Infinite Stamina (PR `#202`): block finite negative deltas on the tracked local
+// player's `CPedStaminaComp` instead of periodically writing +max every 15 ticks so stamina stays
+// continuous and gym workout gains record normally. Falls back to legacy refill if unavailable.
+const PED_STAMINA_SET_PROLOGUE: [u8; 15] = [
+    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x58, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x40,
+];
+static PED_STAMINA_SET_HOOK: Mutex<Option<ActiveInlineHookN<15>>> = Mutex::new(None);
+static PED_STAMINA_SET_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static PED_STAMINA_SET_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static PED_STAMINA_SET_HOOK_LOGGED: AtomicBool = AtomicBool::new(false);
+static INF_STAMINA_TRACKED_COMP: AtomicU64 = AtomicU64::new(0);
+static INF_STAMINA_SEEDED_COMP: AtomicU64 = AtomicU64::new(0);
+static INF_STAMINA_DIAG_BLOCKED: AtomicU64 = AtomicU64::new(0);
+
+fn log_inf_stamina_event(msg: &str) {
+    if !crate::proxy_log_enabled() {
+        return;
+    }
+    let stuff = crate::config::resolve_stuff_dir();
+    let _ = std::fs::create_dir_all(&stuff);
+    let path = stuff.join("menyoo_proxy.log");
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "[Menyoo InfStamina] {msg}");
+        let _ = f.flush();
+    }
+}
+
+/// Whether a `CPedStaminaComp` delta setter call must be suppressed for Infinite Stamina.
+/// Only finite, strictly negative drains on the tracked local-player component are blocked.
+#[inline]
+pub(crate) fn should_block_ped_stamina_delta(tracked: bool, active: bool, amount: f32) -> bool {
+    tracked && active && amount.is_finite() && amount < 0.0
+}
+
+extern "system" fn ped_stamina_set_inf_detour(comp: u64, amount: f32, r8d: u32) {
+    let tramp = PED_STAMINA_SET_TRAMP.load(Ordering::Acquire);
+    if tramp == 0 {
+        return;
+    }
+    let orig: extern "system" fn(u64, f32, u32) = unsafe { std::mem::transmute(tramp) };
+    let tracked = comp != 0 && comp == INF_STAMINA_TRACKED_COMP.load(Ordering::Acquire);
+    let active = (LOOP_MASK.load(Ordering::Relaxed) & LOOP_INF_STAMINA) != 0;
+    if should_block_ped_stamina_delta(tracked, active, amount) {
+        let n = INF_STAMINA_DIAG_BLOCKED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 {
+            log_inf_stamina_event(&format!(
+                "guard active comp=0x{comp:x} first blocked delta={amount:.4} (subsequent drains are silent)"
+            ));
+        }
+        return;
+    }
+    if tracked && !active {
+        INF_STAMINA_SEEDED_COMP.store(0, Ordering::Release);
+    }
+    orig(comp, amount, r8d);
+}
+
+fn ensure_ped_stamina_set_hook_installed(base: u64, rvas: &RvaTable) {
+    if base <= 0x10000 || rvas.fn_ped_stamina_set == 0 {
+        return;
+    }
+    if !PED_STAMINA_SET_HOOK_INSTALLED.load(Ordering::Acquire)
+        && let Ok(mut slot) = PED_STAMINA_SET_HOOK.lock()
+    {
+        match install_inline_hook_n::<15>(
+            (base + rvas.fn_ped_stamina_set) as usize,
+            &PED_STAMINA_SET_PROLOGUE,
+            ped_stamina_set_inf_detour as *const () as usize,
+            &mut slot,
+            &PED_STAMINA_SET_TRAMP,
+        ) {
+            Ok(()) => {
+                PED_STAMINA_SET_HOOK_INSTALLED.store(true, Ordering::Release);
+                if !PED_STAMINA_SET_HOOK_LOGGED.swap(true, Ordering::AcqRel) {
+                    log_inf_stamina_event("depletion guard installed (ped_stamina_set prologue verified)");
+                }
+            }
+            Err(err) => {
+                if !PED_STAMINA_SET_HOOK_LOGGED.swap(true, Ordering::AcqRel) {
+                    log_inf_stamina_event(&format!(
+                        "depletion guard unavailable: {err}; keeping legacy refill"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn uninstall_ped_stamina_set_hook() {
+    INF_STAMINA_TRACKED_COMP.store(0, Ordering::Release);
+    INF_STAMINA_SEEDED_COMP.store(0, Ordering::Release);
+    PED_STAMINA_SET_HOOK_INSTALLED.store(false, Ordering::Release);
+    if let Ok(mut slot) = PED_STAMINA_SET_HOOK.lock() {
+        uninstall_inline_hook_n::<15>(&mut slot, &PED_STAMINA_SET_TRAMP);
+    }
+}
+
+fn step_infinite_stamina_only(base: u64, rvas: &RvaTable) {
+    if base <= 0x10000 || rvas.fn_get_ped_stamina_comp == 0 || rvas.fn_ped_replenish_stamina == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let get_st: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_stamina_comp) as usize) };
+    let comp = get_st(ent_id);
+    if comp <= 0x10000 {
+        return;
+    }
+    DIAG_PED_STAMINA_COMP.store(comp, Ordering::Relaxed);
+    INF_STAMINA_TRACKED_COMP.store(comp, Ordering::Release);
+    ensure_ped_stamina_set_hook_installed(base, rvas);
+    let rep_st: extern "system" fn(u64) =
+        unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_stamina) as usize) };
+    if PED_STAMINA_SET_HOOK_INSTALLED.load(Ordering::Acquire) {
+        if INF_STAMINA_SEEDED_COMP.load(Ordering::Acquire) != comp {
+            rep_st(comp);
+            INF_STAMINA_SEEDED_COMP.store(comp, Ordering::Release);
+        }
+    } else {
+        rep_st(comp);
+    }
+}
 
 /// Replenishes ONLY player stamina via `CPedStaminaComp` — NEVER touches Health or Armor!
 fn apply_ped_replenish_stamina_only(base: u64, rvas: &RvaTable) {
@@ -47107,17 +48254,15 @@ fn apply_metaped_outfit_for_ped(
         };
     }
 
-    // Feature #8 Fix (a): Force HD LOD0..LOD3 (`oh[0x0a] = 0x0f`) and high-detail `arg5 = 2` for
-    // the local player so outfits never stream low-detail muddy/dark LOD1 (`0x03`) diffuse maps!
-    let is_local_player = read_local_ped(base, rvas) == Some(ped);
-    if is_local_player {
-        oh.flags = (oh.flags & !0x00FF_0000) | 0x000F_0000;
-    }
+    // `v4.3.2` (`GH #187`): Force HD LOD0..LOD3 (`oh[0x0a] = 0x0f`) and high-detail `detail_flag = 2`
+    // for ALL spawned MetaPeds (not just local player) so Bodyguards, Attackers, and Named NPCs
+    // always stream full visible drawables instead of spawning as floating guns!
+    oh.flags = (oh.flags & !0x00FF_0000) | 0x000F_0000;
 
     if rvas.fn_stream_and_apply_metaped_outfit != 0 {
         let mut out_token = [0u32; 4];
         let zero_filter = AlignedZero32::default();
-        let detail_flag = if is_local_player { 2u8 } else { 0u8 };
+        let detail_flag = 2u8;
         // SAFETY: verified 6-arg `StreamAndApplyMetaPedOutfit(&mut token12, CPed*, mode=2, &outfitHandle12, arg5=2_hd, &zero16)`.
         let stream_apply: extern "system" fn(
             *mut [u32; 4],
@@ -47128,6 +48273,25 @@ fn apply_metaped_outfit_for_ped(
             *const AlignedZero32,
         ) = unsafe { std::mem::transmute((base + rvas.fn_stream_and_apply_metaped_outfit) as usize) };
         stream_apply(&mut out_token, ped, 2, &oh, detail_flag, &zero_filter);
+        // Immediate fallback to direct apply if the streaming queue left outfit state empty on spawn.
+        if rvas.fn_apply_metaped_outfit_direct != 0
+            && let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+            && read_active_ped_outfit_state(base, rvas, ent_id) == (0, 0)
+        {
+            let zero_a = AlignedZero32::default();
+            let zero_b = AlignedZero32::default();
+            let direct_apply: extern "system" fn(
+                u64,
+                *const MetaPedOutfitHandle,
+                u8,
+                u32,
+                *const AlignedZero32,
+                *const AlignedZero32,
+            ) -> u8 = unsafe {
+                std::mem::transmute((base + rvas.fn_apply_metaped_outfit_direct) as usize)
+            };
+            let _ = direct_apply(ped, &oh, 2, 0, &zero_a, &zero_b);
+        }
     } else if rvas.fn_apply_metaped_outfit_direct != 0 {
         let zero_a = AlignedZero32::default();
         let zero_b = AlignedZero32::default();
@@ -53922,6 +55086,24 @@ pub(crate) fn compute_teleport_settle_deadline_ms(far_warp: bool) -> u64 {
     if far_warp { 4_000 } else { 1_500 }
 }
 
+/// Pure `v4.3.2` (`GH #207`) vehicle-aware settle deadline (`ms`): gives far cross-map vehicle
+/// teleports `6,500 ms` so road collision always finishes streaming before unfreezing!
+#[inline]
+pub(crate) fn compute_teleport_settle_deadline_ms_ex(far_warp: bool, is_veh: bool) -> u64 {
+    if far_warp && is_veh {
+        6_500
+    } else {
+        compute_teleport_settle_deadline_ms(far_warp)
+    }
+}
+
+/// Pure `v4.3.2` (`GH #207`) vehicle landing clearance (`0.65 m` above probed asphalt) paired with
+/// `place_active_entity_on_ground_native(..., true)` so cars land flush on tires instead of sky-dropping!
+#[inline]
+pub(crate) fn teleport_veh_landing_clearance_m() -> f32 {
+    0.65
+}
+
 /// Pure `v4.3.1` (`GH #159`) explicit-3D widened fallback floor probe window (`[z + 1.5, z - 80.0]`)
 /// used ONLY AFTER the local `[z + 1.5, z - 4.0]` interior/penthouse floor probe misses on a
 /// non-skydive coordinate (`target_z < 350.0`) so elevated landmarks/Atlas/POIs/Free-Cam teleports
@@ -54017,8 +55199,17 @@ fn apply_teleport_safe_ex(
         street_z_override = Some(sz.max(1.5) + 1.5);
     }
 
+    let is_veh = active_veh.is_some();
     let mut safe_z = if is_explicit_3d {
         pos[2]
+    } else if is_veh {
+        street_z_override
+            .or_else(|| {
+                trainer::query_world_min_height_at_xy(base, rvas, pos[0], pos[1])
+                    .filter(|&z| z.is_finite() && z > 0.5)
+                    .map(|z| z + 2.0)
+            })
+            .unwrap_or_else(|| trainer::resolve_safe_waypoint_z(base, rvas, pos, fallback_z))
     } else {
         street_z_override
             .unwrap_or_else(|| trainer::resolve_safe_waypoint_z(base, rvas, pos, fallback_z))
@@ -54029,7 +55220,6 @@ fn apply_teleport_safe_ex(
         dx * dx + dy * dy > 80.0 * 80.0
     });
     let mut probe_hit = false;
-    let is_veh = active_veh.is_some();
     let clearance_m = teleport_ground_clearance_m(is_veh);
     let probe_exclude = active_veh.unwrap_or(local_ped);
     // Within loaded collision range, refine ground Z via smart downward `WorldProbe` raycast
@@ -54082,13 +55272,20 @@ fn apply_teleport_safe_ex(
                 base,
                 rvas,
                 local_ped,
-                if need_settle { 4_000 } else { 3_800 },
+                if need_settle && is_veh {
+                    7_000
+                } else if need_settle {
+                    4_000
+                } else {
+                    3_800
+                },
             );
         }
         if need_settle {
             let now_us = hook_monotonic_us();
-            let deadline_us =
-                now_us.saturating_add(compute_teleport_settle_deadline_ms(far_warp).saturating_mul(1_000));
+            let deadline_us = now_us.saturating_add(
+                compute_teleport_settle_deadline_ms_ex(far_warp, is_veh).saturating_mul(1_000),
+            );
             engage_wp_settle_freeze(base, rvas, ent, local_ped, is_veh);
             write_settle_entity_pos(base, rvas, ent, is_veh, target, true);
             if let Ok(mut g) = PENDING_WP_SETTLE.lock() {
@@ -54300,18 +55497,32 @@ fn step_waypoint_settle(base: u64, rvas: &RvaTable) {
     match compute_teleport_settle_action(live_pos[2], target[2], probe_hit_z, snapped) {
         TeleportSettleAction::SnapToGround(base_land_z) => {
             release_wp_settle_freeze(base, rvas);
-            // Stage 2 (`GH #74`, `keatit71`): elevate vehicles (`+1.35 m` above probed ground vs `+0.85 m`
-            // on foot) and zero both linear & angular velocity so tall-suspension/lifted vehicles settle
-            // cleanly onto the asphalt instead of clipping tires/chassis underground!
+            // `v4.3.2` (`GH #207`): Place vehicles at `+0.65 m` above probed asphalt, level upright
+            // if tilted, run native `place_active_entity_on_ground_native(..., true)`, and zero both
+            // linear and angular velocity so vehicles land smoothly on all four wheels!
             let land_z = if is_veh {
-                base_land_z + (teleport_ground_clearance_m(true) - teleport_ground_clearance_m(false))
+                base_land_z - teleport_ground_clearance_m(false) + teleport_veh_landing_clearance_m()
             } else {
                 base_land_z
             };
             let land = [target[0], target[1], land_z];
+            if is_veh
+                && let Some((right, fwd, up, _)) = trainer::read_entity_basis_and_pos(ent, rvas)
+                && up[2] < 0.90
+            {
+                let (safe_right, safe_fwd) = compute_safe_upright_basis_xy(right, fwd);
+                let _ = teleport_entity_native(
+                    base,
+                    rvas,
+                    ent,
+                    land,
+                    Some((safe_right, safe_fwd)),
+                    true,
+                );
+            }
             write_settle_entity_pos(base, rvas, ent, is_veh, land, false);
-            if !is_veh && !is_explicit_3d {
-                place_active_entity_on_ground_native(base, rvas, ent, false);
+            if !is_explicit_3d {
+                place_active_entity_on_ground_native(base, rvas, ent, is_veh);
             }
             if !is_veh || !set_entity_vel_and_ang_vel_native(base, rvas, ent, [0.0; 3], [0.0; 3]) {
                 set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
@@ -54350,7 +55561,9 @@ fn step_waypoint_settle(base: u64, rvas: &RvaTable) {
             if !snapped && final_tick && !is_explicit_3d {
                 place_active_entity_on_ground_native(base, rvas, ent, is_veh);
             }
-            set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
+            if !is_veh || !set_entity_vel_and_ang_vel_native(base, rvas, ent, [0.0; 3], [0.0; 3]) {
+                set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
+            }
         }
         TeleportSettleAction::None => {
             if !snapped {
@@ -54360,7 +55573,11 @@ fn step_waypoint_settle(base: u64, rvas: &RvaTable) {
                     if !is_explicit_3d {
                         place_active_entity_on_ground_native(base, rvas, ent, is_veh);
                     }
-                    set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
+                    if !is_veh
+                        || !set_entity_vel_and_ang_vel_native(base, rvas, ent, [0.0; 3], [0.0; 3])
+                    {
+                        set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
+                    }
                     // `GH #159`: Re-arm full 3.8 s post-teleport fall shield at unfreeze!
                     if local_ped > 0x10000 {
                         arm_teleport_fall_shield_ms(base, rvas, local_ped, 3_800);
@@ -58331,23 +59548,76 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         }
     }
 
-    // 14. Tranquilizer / Non-Lethal Knockout Rounds (LMB / RT knocks down aimed alive non-bodyguard ped!)
-    if (ex & LOOP_EX_TRANQ_ROUNDS) != 0 && !menu_open && input_fire_held() && tick % 6 == 0
+    // 14. Tranquilizer / Non-Lethal Knockout Rounds (`v4.3.2` `@krishna_palpattuwar`):
+    // Detect EVERY shot (clip decrement, `fn_is_ped_shooting` rising edge, or fire-button edge),
+    // keep active weapon `CWeaponDamageInfo::Damage (+0x18)` clamped to non-lethal `1.0`, and
+    // trigger an ~8 s native ragdoll knockdown on the aimed live ped (`<= 80 m`) without killing!
+    if (ex & LOOP_EX_TRANQ_ROUNDS) != 0 && !menu_open
         && read_current_vehicle(base, rvas).is_none()
         && let Some(ped) = read_local_ped(base, rvas)
-        && let Some((_, ray_dir, _, ray_origin)) = trainer::read_camera_mat34(base, rvas)
     {
-        let mut ex_list = vec![ped];
-        if let Ok(bgs) = BODYGUARDS.try_lock() {
-            ex_list.extend(bgs.iter().copied());
-        }
-        if let Some((_, target)) = trainer::find_entity_along_ray(
-            base, rvas, rvas.ped_pool, ray_origin, ray_dir, 85.0, 1.8, &ex_list,
-        ) && is_ped_alive_for_combat(base, rvas, target)
+        let fire_held = input_fire_held();
+        let fire_edge = fire_held && !TRANQ_PREV_FIRE_HELD.swap(fire_held, Ordering::AcqRel);
+        let shooting_now = rvas.fn_is_ped_shooting != 0 && {
+            let is_sh: extern "system" fn(u64) -> u8 =
+                unsafe { std::mem::transmute((base + rvas.fn_is_ped_shooting) as usize) };
+            is_sh(ped) != 0
+        };
+        let shooting_edge =
+            shooting_now && !TRANQ_PREV_SHOOTING.swap(shooting_now, Ordering::AcqRel);
+        let mut clip_shot = false;
+        if let Some((_mgr, cur_wep)) = get_active_weapon_mgr_and_cur(base, rvas)
+            && cur_wep > 0x10000
         {
-            let _ = issue_task_hands_up(base, rvas, target, ped, 20_000);
-            set_entity_velocity_native(base, rvas, target, [ray_dir[0] * 4.0, ray_dir[1] * 4.0, -3.0]);
+            let (cur_clip, _) = read_weapon_clip_counts(cur_wep, rvas);
+            let prev_wep = TRANQ_PREV_WEP_PTR.swap(cur_wep, Ordering::AcqRel);
+            let prev_clip = TRANQ_PREV_CLIP.swap(cur_clip, Ordering::AcqRel);
+            if prev_wep == cur_wep && prev_clip > 0 && cur_clip >= 0 && cur_clip < prev_clip {
+                clip_shot = true;
+            }
         }
+        let hold_repeat = fire_held
+            && tick.saturating_sub(TRANQ_LAST_HOLD_TICK.load(Ordering::Relaxed)) >= 6;
+        let shot_detected = clip_shot || shooting_edge || fire_edge || hold_repeat;
+        if shot_detected
+            && let Some((_, ray_dir, _, ray_origin)) = trainer::read_camera_mat34(base, rvas)
+        {
+            TRANQ_LAST_HOLD_TICK.store(tick, Ordering::Relaxed);
+            let mut ex_list = vec![ped];
+            if let Ok(bgs) = BODYGUARDS.try_lock() {
+                ex_list.extend(bgs.iter().copied());
+            }
+            if let Some((_, target)) = trainer::find_entity_along_ray(
+                base, rvas, rvas.ped_pool, ray_origin, ray_dir, 80.0, 1.8, &ex_list,
+            ) && is_ped_alive_for_combat(base, rvas, target)
+            {
+                if rvas.fn_clear_ped_tasks_both != 0 {
+                    let clr_both: extern "system" fn(u64, u8, u8) = unsafe {
+                        std::mem::transmute((base + rvas.fn_clear_ped_tasks_both) as usize)
+                    };
+                    clr_both(target, 1, 1);
+                } else if rvas.fn_clear_ped_tasks != 0 {
+                    let clr: extern "system" fn(u64) =
+                        unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+                    clr(target);
+                }
+                trigger_ped_nm_ragdoll(base, rvas, target, 8_000, 8_500);
+                if !read_ped_ragdoll_active(base, rvas, target) {
+                    let _ = safe_set_ped_ragdoll_direct(base, rvas, target, 0, 1);
+                }
+                set_entity_velocity_native(
+                    base,
+                    rvas,
+                    target,
+                    [ray_dir[0] * 1.5, ray_dir[1] * 1.5, -1.0],
+                );
+            }
+        }
+    } else {
+        TRANQ_PREV_SHOOTING.store(false, Ordering::Relaxed);
+        TRANQ_PREV_FIRE_HELD.store(false, Ordering::Relaxed);
+        TRANQ_PREV_WEP_PTR.store(0, Ordering::Relaxed);
+        TRANQ_PREV_CLIP.store(-1, Ordering::Relaxed);
     }
 
     // 15. PTFX Flame Hand Trails & Vehicle Wheel Fire Trails
@@ -60790,17 +62060,149 @@ fn read_ped_metaped_type(base: u64, rvas: &RvaTable, ped: u64) -> u8 {
     get_type(h64)
 }
 
-/// Keeps the swapped player skin/animal `strRequest` token pinned across frames so async MetaPed
-/// outfit & drawable streaming (`CreateDrawHandler`) never get evicted mid-swap!
-fn pin_or_release_ped_token(base: u64, rvas: &RvaTable, role: u8, token: &mut u32) {
+/// Keeps the swapped player skin/animal `strRequest` token pinned across frames AND pins newly
+/// spawned NPC/Bodyguard/Attacker `strRequest` tokens for ~60 ticks (`v4.3.2` `GH #187`) until
+/// `draw_handler != 0`, retrying MetaPed outfit streaming up to 5x so spawned peds never appear
+/// as floating weapons!
+fn pin_or_release_ped_token(
+    base: u64,
+    rvas: &RvaTable,
+    role: u8,
+    spawned_ped: Option<u64>,
+    token: &mut u32,
+) {
     if role == 5 || role == 7 {
         let mut old = CURRENT_SKIN_PIN_TOKEN.swap(*token, Ordering::AcqRel);
         *token = 0;
         if old != 0 {
             release_str_request(base, rvas, &mut old);
         }
+    } else if role != 10
+        && let Some(ped_ptr) = spawned_ped
+        && ped_ptr > 0x10000
+        && let Ok(mut pins) = RECENT_SPAWNED_PED_PINS.try_lock()
+    {
+        if pins.len() >= 32 {
+            let mut oldest = pins.remove(0);
+            if oldest.token != 0 {
+                release_str_request(base, rvas, &mut oldest.token);
+            }
+        }
+        let tok = *token;
+        *token = 0;
+        pins.push(PendingSpawnedPedSettle {
+            ped_ptr,
+            token: tok,
+            ticks_left: 60,
+            retry_attempts: 0,
+        });
+        HAS_RECENT_SPAWNED_PED_PINS.store(true, Ordering::Release);
     } else {
         release_str_request(base, rvas, token);
+    }
+}
+
+fn ped_needs_metaped_visibility_retry(base: u64, rvas: &RvaTable, ped_ptr: u64) -> bool {
+    if ped_ptr <= 0x10000 || !ped_has_metaped(base, rvas, ped_ptr) {
+        return false;
+    }
+    let dh = trainer::safe_read::<u64>((ped_ptr + rvas.entity_draw_handler) as usize).unwrap_or(0);
+    if dh == 0 {
+        return true;
+    }
+    trainer::safe_read::<u32>((ped_ptr + rvas.ped_entity_id) as usize)
+        .is_some_and(|eid| read_active_ped_outfit_state(base, rvas, eid).1 == 0)
+}
+
+fn force_ped_visibility_retry_once(base: u64, rvas: &RvaTable, ped_ptr: u64) {
+    if ped_has_metaped(base, rvas, ped_ptr) {
+        let _ = apply_metaped_outfit_for_ped(base, rvas, ped_ptr, 0);
+    }
+    if rvas.fn_reset_entity_alpha != 0 {
+        let reset_alpha: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
+        reset_alpha(ped_ptr);
+    }
+    if rvas.fn_entity_set_visible != 0
+        && let Some(h) = get_entity_script_handle(base, rvas, ped_ptr)
+    {
+        let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
+        set_vis(&h, 1);
+    }
+}
+
+fn retry_squad_ped_visibility_bounded(base: u64, rvas: &RvaTable, ped_ptr: u64) {
+    if !ped_needs_metaped_visibility_retry(base, rvas, ped_ptr) {
+        return;
+    }
+    let can_retry = if let Ok(mut sr) = SQUAD_METAPED_RETRIES.try_lock() {
+        if let Some(e) = sr.iter_mut().find(|(p, _)| *p == ped_ptr) {
+            if e.1 < 5 {
+                e.1 += 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            sr.push((ped_ptr, 1));
+            true
+        }
+    } else {
+        false
+    };
+    if can_retry {
+        force_ped_visibility_retry_once(base, rvas, ped_ptr);
+    }
+}
+
+fn step_spawned_ped_visibility_settle(base: u64, rvas: &RvaTable, tick: u64) {
+    let Ok(mut pins) = RECENT_SPAWNED_PED_PINS.try_lock() else {
+        return;
+    };
+    let mut i = 0usize;
+    while i < pins.len() {
+        pins[i].ticks_left = pins[i].ticks_left.saturating_sub(1);
+        let check_now = tick % 15 == 0 || pins[i].ticks_left == 0;
+        if !check_now {
+            i += 1;
+            continue;
+        }
+        let ped_ptr = pins[i].ped_ptr;
+        let alive = trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped_ptr);
+        if !alive {
+            let mut done = pins.remove(i);
+            if done.token != 0 {
+                release_str_request(base, rvas, &mut done.token);
+            }
+            continue;
+        }
+        let dh = trainer::safe_read::<u64>((ped_ptr + rvas.entity_draw_handler) as usize).unwrap_or(0);
+        let needs_mp = ped_needs_metaped_visibility_retry(base, rvas, ped_ptr);
+        if dh != 0 && !needs_mp {
+            if pins[i].ticks_left <= 30 {
+                let mut done = pins.remove(i);
+                if done.token != 0 {
+                    release_str_request(base, rvas, &mut done.token);
+                }
+                continue;
+            }
+        } else if pins[i].retry_attempts < 5 {
+            pins[i].retry_attempts += 1;
+            pins[i].ticks_left = pins[i].ticks_left.max(30);
+            force_ped_visibility_retry_once(base, rvas, ped_ptr);
+        }
+        if pins[i].ticks_left == 0 {
+            let mut done = pins.remove(i);
+            if done.token != 0 {
+                release_str_request(base, rvas, &mut done.token);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    if pins.is_empty() {
+        HAS_RECENT_SPAWNED_PED_PINS.store(false, Ordering::Release);
     }
 }
 
@@ -63574,9 +64976,11 @@ fn apply_take_nearest_npc_outfit(base: u64, rvas: &RvaTable, strip_first: bool) 
     }
 }
 
-/// 1-click "Take Nearest NPC's Full Look (Keep Protag Rig)": reads the nearest live human NPC's
-/// model hash64 and applies its full native `Appearance12` directly onto the protagonist while
-/// preserving full protagonist moves, melee, phone, and cutscenes (falls back to MetaPed parts!).
+/// 1-click "Take Nearest NPC's Full Look (Keep Protag Rig)" (`v4.3.2`, `GH #200`): reads the
+/// nearest live human NPC's exact worn outfit handle, equipped MetaPed parts, and native scale,
+/// clears protagonist body-skeleton overrides, applies `start_appearance_swap_full` (bypassing
+/// `head_hair_only` so body + outfit + hair ALL transfer!), and overlays the donor's exact worn
+/// parts & scale once the donor look finishes committing!
 fn apply_take_nearest_npc_appearance(base: u64, rvas: &RvaTable) {
     let Some(npc) = resolve_player_or_nearest_npc(base, rvas, true) else {
         return;
@@ -63584,7 +64988,44 @@ fn apply_take_nearest_npc_appearance(base: u64, rvas: &RvaTable) {
     if let Some((_mid, donor_hash64)) = resolve_ped_model_id(base, rvas, npc)
         && donor_hash64 != 0
     {
-        start_appearance_swap(base, rvas, donor_hash64, 0);
+        let donor_oh = trainer::safe_read::<u32>((npc + rvas.ped_entity_id) as usize)
+            .and_then(|eid| {
+                let direct = read_active_ped_outfit_state(base, rvas, eid).1;
+                if direct != 0 {
+                    return Some(direct);
+                }
+                if rvas.fn_get_ped_metaped_data != 0 {
+                    let get_mp: extern "system" fn(u32) -> u64 = unsafe {
+                        std::mem::transmute((base + rvas.fn_get_ped_metaped_data) as usize)
+                    };
+                    return read_active_outfit_hashes_from_mp_data(get_mp(eid))
+                        .into_iter()
+                        .next();
+                }
+                None
+            })
+            .unwrap_or(0);
+        let (_mp_type, donor_parts) = capture_ped_metaped_parts_ex(base, rvas, npc, false);
+        let donor_scale = read_ped_native_scale_metab(base, rvas, npc)
+            .filter(|&s| s.is_finite() && (0.45..=2.20).contains(&s) && (s - 1.0).abs() > 0.015);
+        clear_player_body_skeleton();
+        if !donor_parts.is_empty() || donor_scale.is_some() {
+            if let Ok(mut g) = PENDING_DONOR_NPC_COPY_OVERLAY.try_lock() {
+                *g = Some(DeferredDonorNpcOverlay {
+                    parts: donor_parts,
+                    donor_scale,
+                    ticks_left: 18,
+                    wait_stream_ticks: 240,
+                });
+                HAS_PENDING_DONOR_NPC_COPY_OVERLAY.store(true, Ordering::Release);
+            }
+        } else {
+            HAS_PENDING_DONOR_NPC_COPY_OVERLAY.store(false, Ordering::Release);
+            if let Ok(mut g) = PENDING_DONOR_NPC_COPY_OVERLAY.try_lock() {
+                *g = None;
+            }
+        }
+        start_appearance_swap_full(base, rvas, donor_hash64, donor_oh);
         return;
     }
     apply_take_nearest_npc_outfit(base, rvas, true);
@@ -68590,6 +70031,292 @@ fn walk_live_mission_replay_service(
     Ok(svc)
 }
 
+/// Pure `v4.3.2` (`#ticket-0032`): validates `scrThread::m_state` is runnable (`<= 3`) before
+/// switching VM context and invoking `MissionReplayService` methods.
+#[inline]
+pub(crate) fn is_story_thread_state_ready_for_direct_replay(state: u8) -> bool {
+    state <= 3
+}
+
+/// Pure `v4.3.2` (`#ticket-0032`): validates `MissionReplayService` internal DI service fields
+/// (`[mrs_ptr + 0x10..+0x38]`) contain at least one canonical user-mode pointer before entering
+/// `ResolveMissionGuidFromHash` / `StartReplayAsync::MoveNext`.
+#[inline]
+pub(crate) fn is_mrs_internal_fields_sane(fields: &[u64; 5]) -> bool {
+    fields
+        .iter()
+        .any(|&p| p > 0x10000 && p < 0x0000_8000_0000_0000)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(16))]
+struct GuardedCallRegs {
+    rip: u64,
+    rsp: u64,
+    rbp: u64,
+    rbx: u64,
+    rsi: u64,
+    rdi: u64,
+    r12: u64,
+    r13: u64,
+    r14: u64,
+    r15: u64,
+    xmm: [[u64; 2]; 10],
+    fault_code: u32,
+    _pad: u32,
+    fault_addr: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+const _: () = {
+    assert!(std::mem::offset_of!(GuardedCallRegs, rip) == 0x00);
+    assert!(std::mem::offset_of!(GuardedCallRegs, rsp) == 0x08);
+    assert!(std::mem::offset_of!(GuardedCallRegs, rbp) == 0x10);
+    assert!(std::mem::offset_of!(GuardedCallRegs, rbx) == 0x18);
+    assert!(std::mem::offset_of!(GuardedCallRegs, rsi) == 0x20);
+    assert!(std::mem::offset_of!(GuardedCallRegs, rdi) == 0x28);
+    assert!(std::mem::offset_of!(GuardedCallRegs, r12) == 0x30);
+    assert!(std::mem::offset_of!(GuardedCallRegs, r13) == 0x38);
+    assert!(std::mem::offset_of!(GuardedCallRegs, r14) == 0x40);
+    assert!(std::mem::offset_of!(GuardedCallRegs, r15) == 0x48);
+    assert!(std::mem::offset_of!(GuardedCallRegs, xmm) == 0x50);
+};
+
+#[cfg(target_arch = "x86_64")]
+static MISSION_VM_VEH_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(target_arch = "x86_64")]
+static MISSION_VM_VEH_TID: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_arch = "x86_64")]
+static MISSION_VM_VEH_STATE: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "system" fn mission_vm_av_veh(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, M128A,
+    };
+    let expected_tid = MISSION_VM_VEH_TID.load(Ordering::Acquire);
+    if expected_tid == 0 || info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let cur_tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    if cur_tid != expected_tid {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let er = unsafe { (*info).ExceptionRecord };
+    let cr = unsafe { (*info).ContextRecord };
+    if er.is_null() || cr.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let code = unsafe { (*er).ExceptionCode as u32 };
+    // Catch hardware faults (`ACCESS_VIOLATION`, `ILLEGAL_INSTRUCTION`, `ARRAY_BOUNDS_EXCEEDED`, `INT_DIVIDE_BY_ZERO`).
+    if !matches!(code, 0xC000_0005 | 0xC000_001D | 0xC000_008C | 0xC000_0094) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let state_ptr = MISSION_VM_VEH_STATE.swap(0, Ordering::AcqRel) as *mut GuardedCallRegs;
+    MISSION_VM_VEH_TID.store(0, Ordering::Release);
+    if state_ptr.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    unsafe {
+        let st = &mut *state_ptr;
+        st.fault_code = code;
+        st.fault_addr = if (*er).NumberParameters >= 2 {
+            (*er).ExceptionInformation[1] as u64
+        } else {
+            0
+        };
+        let c = &mut *cr;
+        c.Rip = st.rip;
+        c.Rsp = st.rsp;
+        c.Rbp = st.rbp;
+        c.Rbx = st.rbx;
+        c.Rsi = st.rsi;
+        c.Rdi = st.rdi;
+        c.R12 = st.r12;
+        c.R13 = st.r13;
+        c.R14 = st.r14;
+        c.R15 = st.r15;
+        let to_m128 = |pair: [u64; 2]| M128A {
+            Low: pair[0],
+            High: pair[1] as i64,
+        };
+        c.Anonymous.Anonymous.Xmm6 = to_m128(st.xmm[0]);
+        c.Anonymous.Anonymous.Xmm7 = to_m128(st.xmm[1]);
+        c.Anonymous.Anonymous.Xmm8 = to_m128(st.xmm[2]);
+        c.Anonymous.Anonymous.Xmm9 = to_m128(st.xmm[3]);
+        c.Anonymous.Anonymous.Xmm10 = to_m128(st.xmm[4]);
+        c.Anonymous.Anonymous.Xmm11 = to_m128(st.xmm[5]);
+        c.Anonymous.Anonymous.Xmm12 = to_m128(st.xmm[6]);
+        c.Anonymous.Anonymous.Xmm13 = to_m128(st.xmm[7]);
+        c.Anonymous.Anonymous.Xmm14 = to_m128(st.xmm[8]);
+        c.Anonymous.Anonymous.Xmm15 = to_m128(st.xmm[9]);
+        c.Rax = 1;
+    }
+    EXCEPTION_CONTINUE_EXECUTION
+}
+
+/// Runs `func(ctx)` under a scoped first-chance Vectored Exception Handler (`v4.3.2` `#ticket-0032`):
+/// if the foreign native VM call faults (e.g., `LDLEN_U32` on a NULL managed array at `addr=0x8`),
+/// cleanly restores all non-volatile x64 registers + `rsp` and returns `Err((exc_code, fault_addr))`
+/// so outer Rust RAII guards (`VmThreadScopeGuard`) unwind cleanly without crashing!
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+pub(crate) unsafe fn call_with_av_guard(
+    func: extern "system" fn(*mut std::ffi::c_void),
+    ctx: *mut std::ffi::c_void,
+) -> Result<(), (u32, u64)> {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, RemoveVectoredExceptionHandler,
+    };
+    struct VehCleanup(*mut std::ffi::c_void);
+    impl Drop for VehCleanup {
+        fn drop(&mut self) {
+            MISSION_VM_VEH_TID.store(0, Ordering::Release);
+            MISSION_VM_VEH_STATE.store(0, Ordering::Release);
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = RemoveVectoredExceptionHandler(self.0);
+                }
+            }
+        }
+    }
+    let _lock = MISSION_VM_VEH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = GuardedCallRegs {
+        rip: 0,
+        rsp: 0,
+        rbp: 0,
+        rbx: 0,
+        rsi: 0,
+        rdi: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+        xmm: [[0; 2]; 10],
+        fault_code: 0,
+        _pad: 0,
+        fault_addr: 0,
+    };
+    let veh = unsafe { AddVectoredExceptionHandler(1, Some(mission_vm_av_veh)) };
+    let _cleanup = VehCleanup(veh);
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let state_ptr = (&mut state as *mut GuardedCallRegs) as usize;
+    MISSION_VM_VEH_STATE.store(state_ptr, Ordering::Release);
+    MISSION_VM_VEH_TID.store(tid, Ordering::Release);
+    let faulted: u64;
+    unsafe {
+        std::arch::asm!(
+            "lea rax, [rip + 2f]",
+            "mov [r10 + 0x00], rax",
+            "mov [r10 + 0x08], rsp",
+            "mov [r10 + 0x10], rbp",
+            "mov [r10 + 0x18], rbx",
+            "mov [r10 + 0x20], rsi",
+            "mov [r10 + 0x28], rdi",
+            "mov [r10 + 0x30], r12",
+            "mov [r10 + 0x38], r13",
+            "mov [r10 + 0x40], r14",
+            "mov [r10 + 0x48], r15",
+            "movdqu [r10 + 0x50], xmm6",
+            "movdqu [r10 + 0x60], xmm7",
+            "movdqu [r10 + 0x70], xmm8",
+            "movdqu [r10 + 0x80], xmm9",
+            "movdqu [r10 + 0x90], xmm10",
+            "movdqu [r10 + 0xa0], xmm11",
+            "movdqu [r10 + 0xb0], xmm12",
+            "movdqu [r10 + 0xc0], xmm13",
+            "movdqu [r10 + 0xd0], xmm14",
+            "movdqu [r10 + 0xe0], xmm15",
+            "and rsp, -16",
+            "sub rsp, 0x30",
+            "mov [rsp + 0x20], r10",
+            "call r11",
+            "mov r10, [rsp + 0x20]",
+            "mov rsp, [r10 + 0x08]",
+            "xor eax, eax",
+            "2:",
+            inout("r10") state_ptr => _,
+            inout("r11") (func as usize) => _,
+            inout("rcx") ctx => _,
+            lateout("rax") faulted,
+            clobber_abi("win64"),
+        );
+    }
+    MISSION_VM_VEH_TID.store(0, Ordering::Release);
+    MISSION_VM_VEH_STATE.store(0, Ordering::Release);
+    if faulted != 0 {
+        Err((state.fault_code, state.fault_addr))
+    } else {
+        Ok(())
+    }
+}
+
+#[repr(C)]
+struct GuardedScrVmInvokeArgs {
+    invoke_fn: extern "system" fn(
+        *mut std::ffi::c_void,
+        *const ScrFnDesc16,
+        u32,
+        *const u64,
+        *mut u64,
+        u32,
+    ),
+    vm: *mut std::ffi::c_void,
+    desc: *const ScrFnDesc16,
+    argc: u32,
+    ret_flag: u32,
+    argv: *const u64,
+    ret_out: *mut u64,
+}
+
+extern "system" fn run_scr_vm_invoke_trampoline(ctx: *mut std::ffi::c_void) {
+    let a = unsafe { &*(ctx as *const GuardedScrVmInvokeArgs) };
+    (a.invoke_fn)(a.vm, a.desc, a.argc, a.argv, a.ret_out, a.ret_flag);
+}
+
+fn invoke_scr_vm_method_guarded(
+    invoke_fn: extern "system" fn(
+        *mut std::ffi::c_void,
+        *const ScrFnDesc16,
+        u32,
+        *const u64,
+        *mut u64,
+        u32,
+    ),
+    vm: *mut std::ffi::c_void,
+    desc: *const ScrFnDesc16,
+    argc: u32,
+    argv: *const u64,
+    ret_out: *mut u64,
+    ret_flag: u32,
+) -> Result<(), (u32, u64)> {
+    let mut args = GuardedScrVmInvokeArgs {
+        invoke_fn,
+        vm,
+        desc,
+        argc,
+        ret_flag,
+        argv,
+        ret_out,
+    };
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe {
+            call_with_av_guard(
+                run_scr_vm_invoke_trampoline,
+                (&mut args as *mut GuardedScrVmInvokeArgs).cast(),
+            )
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        run_scr_vm_invoke_trampoline((&mut args as *mut GuardedScrVmInvokeArgs).cast());
+        Ok(())
+    }
+}
+
 /// Schema v30 Direct In-VM Replay Sandbox Launcher (runs safely on `pause_safe_tick_callsite` —
 /// ZERO `UIAPP_PROGRESS`, ZERO Confirm modal, ZERO fake GC objects, RAII-guarded VM & GC scopes!).
 /// Tries every ordered candidate `mission_id_hash32` against stateless `ResolveMissionGuidFromHash`
@@ -68606,6 +70333,13 @@ fn invoke_direct_mission_replay(
     let Some(tptr) = find_main_story_script_thread(base, rvas, &mut reader) else {
         return Err(2);
     };
+    // `v4.3.2` (`#ticket-0032`): verify story thread state is strictly `<= 3` before VM entry.
+    let tstate = reader
+        .read::<u8>((tptr + rvas.scr_thread_state) as usize)
+        .unwrap_or(0xFF);
+    if !is_story_thread_state_ready_for_direct_replay(tstate) {
+        return Err(2);
+    }
     let Some((imp01_prog, imp03_prog)) = resolve_story_import_progs(rvas, tptr, &mut reader) else {
         return Err(3);
     };
@@ -68653,6 +70387,17 @@ fn invoke_direct_mission_replay(
 
     // Walk live `MissionReplayService*` inside the active GC scope.
     let mrs_ptr = walk_live_mission_replay_service(base, rvas, tptr, expected_mrs_type, &mut reader)?;
+    // `v4.3.2` (`#ticket-0032`): preflight validate `mrs_ptr`'s internal fields before VM invoke.
+    let mrs_fields = [
+        reader.read::<u64>((mrs_ptr + 0x10) as usize).ok_or(7u32)?,
+        reader.read::<u64>((mrs_ptr + 0x18) as usize).ok_or(7u32)?,
+        reader.read::<u64>((mrs_ptr + 0x20) as usize).ok_or(7u32)?,
+        reader.read::<u64>((mrs_ptr + 0x28) as usize).ok_or(7u32)?,
+        reader.read::<u64>((mrs_ptr + 0x30) as usize).ok_or(7u32)?,
+    ];
+    if !is_mrs_internal_fields_sane(&mrs_fields) {
+        return Err(7);
+    }
 
     let invoke_method: extern "system" fn(
         *mut std::ffi::c_void,
@@ -68663,9 +70408,9 @@ fn invoke_direct_mission_replay(
         u32,
     ) = unsafe { std::mem::transmute((base + rvas.fn_scr_vm_invoke_method) as usize) };
 
-    // Call #1: Stateless `ResolveMissionGuidFromHash` (read-only DB lookup, <20 us per candidate).
-    // Iterates all ordered candidate hashes so UI parent groups automatically fall through to their
-    // concrete playable child mission entry!
+    // Call #1: Stateless `ResolveMissionGuidFromHash` (read-only DB lookup, <20 us per candidate),
+    // wrapped in scoped VEH guard (`v4.3.2` `#ticket-0032`) so uninitialized DB arrays return
+    // `Err(11)` and fall back cleanly instead of CTD'ing inside `LDLEN_U32`!
     let mut guid16 = [0u8; 16];
     let mut resolved_hash = 0u32;
     let fn_resolve = ScrFnDesc16 {
@@ -68680,7 +70425,23 @@ fn invoke_direct_mission_replay(
         guid16.fill(0);
         let argv1: [u64; 3] = [0, u64::from(cand_hash), guid16.as_mut_ptr() as u64];
         let mut ret1: u64 = 0;
-        invoke_method(vm, &fn_resolve, 3, argv1.as_ptr(), &mut ret1, 1);
+        if let Err((exc, addr)) = invoke_scr_vm_method_guarded(
+            invoke_method,
+            vm,
+            &fn_resolve,
+            3,
+            argv1.as_ptr(),
+            &mut ret1,
+            1,
+        ) {
+            tracing::warn!(
+                exc = format_args!("{exc:#x}"),
+                addr = format_args!("{addr:#x}"),
+                cand_hash = format_args!("{cand_hash:#x}"),
+                "[MENYOO-MISSION] guarded VM exception in ResolveMissionGuidFromHash; falling back"
+            );
+            return Err(11);
+        }
         if (ret1 & 0xFF) != 0 && !guid16.iter().all(|&b| b == 0) {
             resolved_hash = cand_hash;
             break;
@@ -68691,8 +70452,9 @@ fn invoke_direct_mission_replay(
     }
     DIAG_W5_GUID_RESOLVED.store(true, Ordering::Relaxed);
 
-    // Call #2: Official `MissionReplayService::StartReplayAsync::MoveNext` (`align(16)` `0x50B` SM).
-    // VM boxes `&mut sm` onto the managed GC heap with full write barriers before returning!
+    // Call #2: Official `MissionReplayService::StartReplayAsync::MoveNext` (`align(16)` `0x50B` SM),
+    // wrapped in scoped VEH guard so any NULL managed array / VM fault cleanly drops `scope` and
+    // routes to `FallbackUiApp` / `FallbackScript` (`Err(11)`).
     let mut sm = StartReplaySM {
         state: -1,
         pad_04: 0,
@@ -68711,7 +70473,23 @@ fn invoke_direct_mission_replay(
         prog_ptr: imp01_prog,
     };
     let argv2: [u64; 1] = [(&mut sm as *mut StartReplaySM) as u64];
-    invoke_method(vm, &fn_start, 1, argv2.as_ptr(), std::ptr::null_mut(), 0);
+    if let Err((exc, addr)) = invoke_scr_vm_method_guarded(
+        invoke_method,
+        vm,
+        &fn_start,
+        1,
+        argv2.as_ptr(),
+        std::ptr::null_mut(),
+        0,
+    ) {
+        tracing::warn!(
+            exc = format_args!("{exc:#x}"),
+            addr = format_args!("{addr:#x}"),
+            resolved_hash = format_args!("{resolved_hash:#x}"),
+            "[MENYOO-MISSION] guarded VM exception in StartReplayAsync; falling back"
+        );
+        return Err(11);
+    }
     let sm_state = sm.state;
     DIAG_W5_REPLAY_SM_STATE.store(sm_state, Ordering::Relaxed);
     drop(scope);
@@ -71925,9 +73703,10 @@ fn step_native_first_person(base: u64, rvas: &RvaTable, active: bool, tick: u64)
         }
         return;
     }
-    // `GH #158`: Never fight ATM, cutscene, phone, or scripted interaction cameras by re-forcing `set_vm(2)`!
+    // `GH #158` + PR `#205`: Never fight ATM, cutscene, phone, or scripted interaction cameras by re-forcing `set_vm(2)`,
+    // while NOT aborting during normal Native 1P aiming (`CAM_FP_SCRIPTED_OR_INTERACTION` omits `flag_tp_follow_dom`).
     if CAM_SUSPEND_FOR_CUTSCENE_OR_PHONE.load(Ordering::Acquire)
-        || TP_CAM_AUTO_PAUSED_AIM_SCOPE.load(Ordering::Acquire)
+        || CAM_FP_SCRIPTED_OR_INTERACTION.load(Ordering::Acquire)
     {
         return;
     }
@@ -73724,18 +75503,22 @@ fn apply_save_full_current_vehicle(base: u64, rvas: &RvaTable) {
         return;
     };
     scan_vehicle_lsc_mods(base, rvas);
-    if active_or_last_vehicle(base, rvas).is_none() {
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
         append_save_path_diag_log(
             &stuff_dir,
             &format!(
-                "[Menyoo SaveVehicle] note '{}': no active/recent vehicle (saving base preset)",
+                "[Menyoo SaveVehicle] skipped '{}': no active/recent vehicle on foot",
                 preset.name
             ),
         );
-    }
-    if let Some(veh) = active_or_last_vehicle(base, rvas) {
+        return;
+    };
+    {
         let live_h = read_entity_model_hash64(veh);
         if live_h != 0 {
+            if preset.hash64 != live_h {
+                preset.model_name.clear();
+            }
             preset.hash64 = live_h;
         }
         let _ = sync_active_veh_lsc_owner(veh, live_h);
@@ -73992,29 +75775,73 @@ fn apply_save_full_current_vehicle(base: u64, rvas: &RvaTable) {
                 preset.mod_items.push((0, nh));
             }
         }
-        // `#51` / Wave 7.5 (`@GDim01` + `wolfcloaked`): if live MetaVehicle paint/material items
-        // (`0xfdb508cb` / `0x96853611` OR raw `[mc + 0x308]` `cat == 0` garage swatches) were
-        // captured and `primary_rgb`/`secondary_rgb` are untouched Menyoo default placeholders,
-        // clear them to `[0, 0, 0]` so Stage 2 preserves authentic in-game garage material finishes!
+        // `v4.3.2` (`GH #51`): Capture live license plate when blank or default `"MENYOO"`,
+        // capture live extras bitmask (`1..=13`, mask `0x3FFE`) cleanly, and preserve custom RGB
+        // including pure Black `[0, 0, 0]` via explicit `has_custom_*_rgb` flags!
+        if (preset.plate_text.trim().is_empty() || preset.plate_text.eq_ignore_ascii_case("MENYOO"))
+            && let Some(live_plate) = read_vehicle_plate_text_live(base, rvas, veh)
+            && !live_plate.trim().is_empty()
+        {
+            preset.plate_text = live_plate;
+        }
+        let var_comp = read_veh_variation_comp_any(base, rvas, veh);
+        let extra_comp = read_veh_extra_comp(base, rvas, veh);
+        if var_comp > 0x10000 || extra_comp > 0x10000 {
+            let vc_bits = if var_comp > 0x10000 {
+                trainer::safe_read::<u32>((var_comp + 0x302c) as usize).unwrap_or(0)
+            } else {
+                0
+            };
+            let ex_bits = if extra_comp > 0x10000 {
+                trainer::safe_read::<u32>((extra_comp + 4) as usize).unwrap_or(0)
+            } else {
+                0
+            };
+            let live_extras = (if vc_bits != 0 { vc_bits } else { ex_bits }) & 0x3FFE;
+            preset.extras_mask = live_extras;
+            preset.extras_captured = true;
+        }
         let has_raw_mc_items = preset.mod_items.iter().any(|&(c, ih)| c == 0 && ih != 0);
-        if (has_raw_mc_items
-            || preset
-                .mod_items
-                .iter()
-                .any(|&(c, ih)| c == 0xfdb5_08cb && ih != 0))
+        let has_meta_pri = preset
+            .mod_items
+            .iter()
+            .any(|&(c, ih)| c == 0xfdb5_08cb && ih != 0);
+        let has_meta_sec = preset
+            .mod_items
+            .iter()
+            .any(|&(c, ih)| c == 0x9685_3611 && ih != 0);
+        let user_set_rgb = LAST_VEH_CUSTOM_RGB.load(Ordering::Relaxed) != 0;
+        let live_pri_rgb = read_vehicle_primary_rgb_2tier(base, rvas, veh);
+        let live_sec_rgb = read_vehicle_secondary_rgb_2tier(base, rvas, veh);
+        if (has_raw_mc_items || has_meta_pri)
             && preset.primary_rgb == [0, 210, 255]
-            && LAST_VEH_CUSTOM_RGB.load(Ordering::Relaxed) == 0
+            && !user_set_rgb
         {
             preset.primary_rgb = [0, 0, 0];
-        }
-        if (has_raw_mc_items
-            || preset
-                .mod_items
-                .iter()
-                .any(|&(c, ih)| c == 0x9685_3611 && ih != 0))
-            && preset.secondary_rgb == [255, 68, 168]
+            preset.has_custom_primary_rgb = false;
+        } else if preset.primary_rgb == [0, 210, 255] && !user_set_rgb {
+            if let Some(rgb) = live_pri_rgb {
+                preset.primary_rgb = rgb;
+                preset.has_custom_primary_rgb = true;
+            }
+        } else if user_set_rgb
+            || preset.primary_rgb != [0, 0, 0]
+            || live_pri_rgb.is_some_and(|[r, g, b]| r <= 12 && g <= 12 && b <= 12)
         {
+            preset.has_custom_primary_rgb = true;
+        }
+        if (has_raw_mc_items || has_meta_sec) && preset.secondary_rgb == [255, 68, 168] {
             preset.secondary_rgb = [0, 0, 0];
+            preset.has_custom_secondary_rgb = false;
+        } else if preset.secondary_rgb == [255, 68, 168] && !user_set_rgb {
+            if let Some(rgb) = live_sec_rgb {
+                preset.secondary_rgb = rgb;
+                preset.has_custom_secondary_rgb = true;
+            }
+        } else if preset.secondary_rgb != [0, 0, 0]
+            || (user_set_rgb && live_sec_rgb.is_some_and(|[r, g, b]| r <= 12 && g <= 12 && b <= 12))
+        {
+            preset.has_custom_secondary_rgb = true;
         }
     }
     enrich_saved_vehicle_from_live(&mut preset);
@@ -75855,6 +77682,7 @@ fn apply_start_world_fire_at_crosshair(base: u64, rvas: &RvaTable, duration_sec:
 
 /// Pure helper computing scaled `[tbs_min, tbs_max, tbs_cache, spinup]` for Rapid Fire (`mult >= 1.0`).
 /// Preserves exact `0.0` fields on semi-auto weapons so original zero delays are never lifted.
+#[cfg(test)]
 pub(crate) fn compute_rapid_fire_timings(orig: [f32; 4], mult: f32) -> [f32; 4] {
     let m = mult.clamp(1.0, 10.0);
     [
@@ -75867,6 +77695,100 @@ pub(crate) fn compute_rapid_fire_timings(orig: [f32; 4], mult: f32) -> [f32; 4] 
 
 fn rapid_fire_saved_map() -> &'static Mutex<HashMap<usize, [f32; 4]>> {
     RAPID_FIRE_SAVED_ORIG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn rapid_fire_saved_cur_wep_map() -> &'static Mutex<HashMap<usize, (f32, f32)>> {
+    RAPID_FIRE_SAVED_CUR_WEP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Pure `v4.3.2` (`@krishna_palpattuwar`) Rapid Fire timing & live `CWeapon` cache solver:
+/// applies a `0.025 s` floor EVEN on semi-auto weapons whose `orig[0] == 0.0` (using `0.12 s`
+/// base fallback) and returns `(effective_tbs, scaled_info_4)` so BOTH `CWeaponInfoData + 0x160..+0x16c`
+/// AND cached `[CWeapon + 0x11ac]` (`tbs`) / `[CWeapon + 0x11a8]` (`1.0 / tbs`) update live!
+#[inline]
+pub(crate) fn compute_rapid_fire_effective_tbs(orig: [f32; 4], mult: f32) -> (f32, [f32; 4]) {
+    let m = if mult.is_finite() { mult.clamp(1.0, 10.0) } else { 1.0 };
+    let base_tbs = if orig[0].is_finite() && orig[0] > 0.005 {
+        orig[0]
+    } else if orig[1].is_finite() && orig[1] > 0.005 {
+        orig[1]
+    } else if orig[2].is_finite() && orig[2] > 0.005 {
+        orig[2]
+    } else {
+        0.12
+    };
+    let eff_tbs = if m > 1.01 {
+        (base_tbs / m).max(0.025)
+    } else {
+        base_tbs
+    };
+    let scaled = [
+        if m > 1.01 {
+            if orig[0] > 0.0 { (orig[0] / m).max(0.025) } else { eff_tbs }
+        } else {
+            orig[0]
+        },
+        if orig[1] > 0.0 { (orig[1] / m).max(0.025) } else { orig[1] },
+        if orig[2] > 0.0 { (orig[2] / m).max(0.025) } else { orig[2] },
+        if orig[3] > 0.0 { (orig[3] / m).max(0.0) } else { 0.0 },
+    ];
+    (eff_tbs, scaled)
+}
+
+/// Pure `v4.3.2` (`@krishna_palpattuwar`): clamps `[CWeapon + 0x310 / +0x314]` `next_fire_time_ms`
+/// to `cur_time_ms + min_delay_ms` whenever the engine scheduled a longer vanilla cooldown.
+#[inline]
+pub(crate) fn clamp_rapid_fire_next_time_ms(next_ms: u32, cur_time_ms: u32, min_delay_ms: u32) -> u32 {
+    if cur_time_ms == 0 || next_ms <= cur_time_ms {
+        return next_ms;
+    }
+    let cap = cur_time_ms.saturating_add(min_delay_ms.clamp(15, 250));
+    if next_ms > cap && next_ms.saturating_sub(cur_time_ms) <= 10_000 {
+        cap
+    } else {
+        next_ms
+    }
+}
+
+fn read_live_game_time_ms(base: u64, rvas: &RvaTable) -> u32 {
+    if base <= 0x10000 {
+        return 0;
+    }
+    if rvas.g_game_time_ms != 0
+        && let Some(ms) = trainer::safe_read::<u32>((base + rvas.g_game_time_ms) as usize)
+        && ms > 0
+    {
+        return ms;
+    }
+    if rvas.fn_get_game_time_ms != 0 {
+        let get_ms: extern "system" fn() -> u32 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_game_time_ms) as usize) };
+        return get_ms();
+    }
+    0
+}
+
+fn clamp_active_weapon_fire_cooldown(base: u64, rvas: &RvaTable, mult: f32) {
+    let cur_ms = read_live_game_time_ms(base, rvas);
+    if cur_ms == 0 {
+        return;
+    }
+    let Some((_mgr, cur_wep)) = get_active_weapon_mgr_and_cur(base, rvas) else {
+        return;
+    };
+    if cur_wep <= 0x10000 {
+        return;
+    }
+    let delay_ms = (120.0 / mult.clamp(1.0, 10.0)).round().clamp(25.0, 120.0) as u32;
+    for off in [0x310u64, 0x314u64] {
+        let addr = (cur_wep + off) as usize;
+        if let Some(next_ms) = trainer::safe_read::<u32>(addr) {
+            let clamped = clamp_rapid_fire_next_time_ms(next_ms, cur_ms, delay_ms);
+            if clamped != next_ms {
+                let _ = trainer::safe_write::<u32>(addr, clamped);
+            }
+        }
+    }
 }
 
 fn read_active_weapon_info_ptr(base: u64, rvas: &RvaTable) -> Option<usize> {
@@ -75897,18 +77819,20 @@ fn step_rapid_fire_weapon_info(base: u64, rvas: &RvaTable, mult: f32) {
     let Some(wep_info) = read_active_weapon_info_ptr(base, rvas) else {
         return;
     };
-    let Ok(mut saved) = rapid_fire_saved_map().try_lock() else {
-        return;
+    let (eff_tbs, scaled) = {
+        let Ok(mut saved) = rapid_fire_saved_map().try_lock() else {
+            return;
+        };
+        let orig = *saved.entry(wep_info).or_insert_with(|| {
+            [
+                trainer::safe_read::<f32>(wep_info + rvas.wep_info_tbs_min_off as usize).unwrap_or(0.12),
+                trainer::safe_read::<f32>(wep_info + rvas.wep_info_tbs_max_off as usize).unwrap_or(0.12),
+                trainer::safe_read::<f32>(wep_info + rvas.wep_info_tbs_cache_off as usize).unwrap_or(0.12),
+                trainer::safe_read::<f32>(wep_info + rvas.wep_info_spinup_off as usize).unwrap_or(0.0),
+            ]
+        });
+        compute_rapid_fire_effective_tbs(orig, mult)
     };
-    let orig = *saved.entry(wep_info).or_insert_with(|| {
-        [
-            trainer::safe_read::<f32>(wep_info + rvas.wep_info_tbs_min_off as usize).unwrap_or(0.12),
-            trainer::safe_read::<f32>(wep_info + rvas.wep_info_tbs_max_off as usize).unwrap_or(0.12),
-            trainer::safe_read::<f32>(wep_info + rvas.wep_info_tbs_cache_off as usize).unwrap_or(0.12),
-            trainer::safe_read::<f32>(wep_info + rvas.wep_info_spinup_off as usize).unwrap_or(0.0),
-        ]
-    });
-    let scaled = compute_rapid_fire_timings(orig, mult);
     let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_tbs_min_off as usize, scaled[0]);
     if rvas.wep_info_tbs_max_off != 0 {
         let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_tbs_max_off as usize, scaled[1]);
@@ -75919,25 +77843,51 @@ fn step_rapid_fire_weapon_info(base: u64, rvas: &RvaTable, mult: f32) {
     if rvas.wep_info_spinup_off != 0 {
         let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_spinup_off as usize, scaled[3]);
     }
+    // `v4.3.2` (`@krishna_palpattuwar`): Also update `CWeapon`'s cached `tbs` (`+0x11ac`) and
+    // `1.0 / tbs` (`+0x11a8`) populated by `RecalcFireRate` (`0x012e19b0`) on equip/attachment!
+    if let Some((_mgr, cur_wep)) = get_active_weapon_mgr_and_cur(base, rvas)
+        && cur_wep > 0x10000
+        && let (Some(live_inv), Some(live_tbs)) = (
+            trainer::safe_read::<f32>((cur_wep + 0x11a8) as usize),
+            trainer::safe_read::<f32>((cur_wep + 0x11ac) as usize),
+        )
+        && live_tbs.is_finite()
+        && live_inv.is_finite()
+        && (0.005..=10.0).contains(&live_tbs)
+        && (0.05..=250.0).contains(&live_inv)
+        && ((live_inv * live_tbs) - 1.0).abs() < 0.25
+        && let Ok(mut saved_wep) = rapid_fire_saved_cur_wep_map().try_lock()
+    {
+        saved_wep.entry(cur_wep as usize).or_insert((live_inv, live_tbs));
+        let new_inv = (1.0 / eff_tbs).clamp(0.1, 40.0);
+        let _ = trainer::safe_write::<f32>((cur_wep + 0x11ac) as usize, eff_tbs);
+        let _ = trainer::safe_write::<f32>((cur_wep + 0x11a8) as usize, new_inv);
+    }
 }
 
 fn restore_all_rapid_fire_weapons(rvas: &RvaTable) {
-    if rvas.wep_info_tbs_min_off == 0 {
-        return;
+    if rvas.wep_info_tbs_min_off != 0
+        && let Ok(mut saved) = rapid_fire_saved_map().lock()
+    {
+        for (wep_info, orig) in saved.drain() {
+            let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_tbs_min_off as usize, orig[0]);
+            if rvas.wep_info_tbs_max_off != 0 {
+                let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_tbs_max_off as usize, orig[1]);
+            }
+            if rvas.wep_info_tbs_cache_off != 0 {
+                let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_tbs_cache_off as usize, orig[2]);
+            }
+            if rvas.wep_info_spinup_off != 0 {
+                let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_spinup_off as usize, orig[3]);
+            }
+        }
     }
-    let Ok(mut saved) = rapid_fire_saved_map().lock() else {
-        return;
-    };
-    for (wep_info, orig) in saved.drain() {
-        let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_tbs_min_off as usize, orig[0]);
-        if rvas.wep_info_tbs_max_off != 0 {
-            let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_tbs_max_off as usize, orig[1]);
-        }
-        if rvas.wep_info_tbs_cache_off != 0 {
-            let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_tbs_cache_off as usize, orig[2]);
-        }
-        if rvas.wep_info_spinup_off != 0 {
-            let _ = trainer::safe_write::<f32>(wep_info + rvas.wep_info_spinup_off as usize, orig[3]);
+    if let Ok(mut saved_wep) = rapid_fire_saved_cur_wep_map().lock() {
+        for (cur_wep, (orig_inv, orig_tbs)) in saved_wep.drain() {
+            if cur_wep > 0x10000 {
+                let _ = trainer::safe_write::<f32>(cur_wep + 0x11a8, orig_inv);
+                let _ = trainer::safe_write::<f32>(cur_wep + 0x11ac, orig_tbs);
+            }
         }
     }
 }
@@ -78854,7 +80804,9 @@ fn despawn_coop_entities(
     } else {
         0
     };
-    // Pass 1: detach any ped being destroyed OR any remote peer ped currently seated inside a vehicle being destroyed!
+    // Pass 1: detach any ped being destroyed AND EVERY occupant across ALL seats (`0..max_seats`)
+    // of a vehicle being destroyed; NEVER destroy a vehicle while `local_ped` is seated or mid-exit!
+    let mut skip_destroy_vehs: Vec<u64> = Vec::new();
     for &ptr in ptrs {
         if ptr <= 0x10000
             || ptr == local_ped
@@ -78873,10 +80825,31 @@ fn despawn_coop_entities(
                 clr(ptr);
             }
         } else if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, ptr) {
-            // Detach local player cleanly FIRST if riding passenger inside a peer vehicle being despawned!
-            if local_ped > 0x10000 && read_ped_vehicle_ptr(base, rvas, local_ped) == Some(ptr) {
+            // If local player is seated or exiting `ptr`, detach cleanly and DEFER destruction so
+            // `CTaskExitVehicle` never dereferences a freed `CVehicle*` (`@cruxzzzz`)!
+            let mut local_in_this_veh =
+                local_ped > 0x10000 && read_ped_vehicle_ptr(base, rvas, local_ped) == Some(ptr);
+            let (_, max_seats_raw) = read_veh_occupied_seats_mask(base, rvas, ptr, &[]);
+            let max_seats = i32::from(max_seats_raw.clamp(4, 16));
+            for seat in 0..max_seats {
+                let Some(occ_ped) = read_veh_seat_ped_safe(base, rvas, ptr, seat) else {
+                    continue;
+                };
+                if occ_ped == local_ped {
+                    local_in_this_veh = true;
+                } else {
+                    detach_ped_from_vehicle(base, rvas, occ_ped);
+                    if let Some(clr) = clear_tasks {
+                        clr(occ_ped);
+                    }
+                }
+            }
+            if local_in_this_veh {
                 crate::coop::set_ride_along_peer(0);
                 detach_ped_from_vehicle(base, rvas, local_ped);
+                if !skip_destroy_vehs.contains(&ptr) {
+                    skip_destroy_vehs.push(ptr);
+                }
             }
             for &peer_ped in active_peer_peds {
                 if peer_ped > 0x10000
@@ -78916,6 +80889,7 @@ fn despawn_coop_entities(
             || ptr == protected_partner
             || ptr == suppressed_partner
             || (live_story_partner > 0x10000 && ptr == live_story_partner)
+            || skip_destroy_vehs.contains(&ptr)
         {
             continue;
         }
@@ -83501,6 +85475,40 @@ pub(crate) fn resolve_coop_ped_smooth_velocity(target_vel: [f32; 3], live_vz: f3
     [target_vel[0], target_vel[1], vz]
 }
 
+/// Pure `v4.3.2` (`GH #197`): returns `true` only when the remote peer's active weapon is a
+/// real aimable weapon (NOT `0` and NOT `weapon_unarmed_human`), preventing unarmed lock-on
+/// (`LT`/`RMB`) from raising invisible-gun aiming IK on remote peers!
+#[inline]
+pub(crate) const fn is_remote_weapon_aimable_firearm(weapon_hash: u32, unarmed_hash: u32) -> bool {
+    weapon_hash != 0 && (unarmed_hash == 0 || weapon_hash != unarmed_hash)
+}
+
+/// Pure `v4.3.2` (`GH #197`): 2D horizontal footstep catch-up gate — suppresses pacing on slopes/curbs
+/// whenever the remote peer is genuinely stationary (`horiz_speed < 0.12`, no loco flags) and horizontal
+/// error is already `< 0.65 m` (even when grounded capsule Z differs by `0.45..0.65 m`).
+#[inline]
+pub(crate) fn should_use_natural_footstep_catchup_2d(
+    mode: u8,
+    horiz_dist: f32,
+    horiz_speed: f32,
+    action_flags: u16,
+    stuck_walk_clear: bool,
+    has_go_task: bool,
+    combat_busy: bool,
+) -> bool {
+    const LOCO_MASK: u16 =
+        crate::coop::ACT_WALK | crate::coop::ACT_RUN | crate::coop::ACT_SPRINT;
+    if horiz_speed.is_finite()
+        && horiz_speed < 0.12
+        && (action_flags & LOCO_MASK) == 0
+        && horiz_dist.is_finite()
+        && horiz_dist < 0.65
+    {
+        return false;
+    }
+    should_use_natural_footstep_catchup(mode, horiz_dist, stuck_walk_clear, has_go_task, combat_busy)
+}
+
 /// Pure `v4.2.6` natural footstep catch-up gate for `mode == 4` (remote peer stopped while proxy
 /// is `0.45..=3.5 m` behind): walks on foot via `TASK_GO_STRAIGHT_TO_COORD(b_no_stop = 0)`
 /// instead of sliding a frozen mannequin across the pavement with `SetMatrix`!
@@ -86026,7 +88034,16 @@ fn try_task_enter_vehicle_natural(
     true
 }
 
-/// Issues natural door-opening `TASK_LEAVE_VEHICLE` (always passes non-null 16B-aligned zero vec4!).
+/// Pure `v4.3.2` (`@cruxzzzz` / `GH #201`) vehicle natural-exit safety gate: only dispatch
+/// `TASK_LEAVE_VEHICLE` when the vehicle is upright (`up_z > 0.5`), slow (`< 3.0 m/s`), and
+/// the ped occupies a valid seat (`seat_idx >= 0`); otherwise fall back to clean `detach_ped_from_vehicle`.
+#[inline]
+pub(crate) fn is_vehicle_safe_for_natural_exit(up_z: f32, speed_ms: f32, seat_idx: i32) -> bool {
+    up_z.is_finite() && speed_ms.is_finite() && up_z > 0.5 && speed_ms < 3.0 && seat_idx >= 0
+}
+
+/// Issues natural door-opening `TASK_LEAVE_VEHICLE` (always passes non-null 16B-aligned zero vec4!),
+/// gated on upright vehicle (`up[2] > 0.5`), slow speed (`< 3.0 m/s`), and valid seat (`>= 0`).
 fn try_task_leave_vehicle_natural(base: u64, rvas: &RvaTable, ped: u64, veh: u64) -> bool {
     if base <= 0x10000
         || ped <= 0x10000
@@ -86035,6 +88052,15 @@ fn try_task_leave_vehicle_natural(base: u64, rvas: &RvaTable, ped: u64, veh: u64
         || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
         || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
     {
+        return false;
+    }
+    let up_z = trainer::read_entity_basis_and_pos(veh, rvas)
+        .map(|(_, _, up, _)| up[2])
+        .unwrap_or(0.0);
+    let speed_ms = read_entity_velocity_direct(base, rvas, veh)
+        .map_or(0.0, |v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
+    let seat_idx = i32::from(read_ped_seat_index_in_veh(base, rvas, veh, ped));
+    if !is_vehicle_safe_for_natural_exit(up_z, speed_ms, seat_idx) {
         return false;
     }
     let (Some(ped_h), Some(veh_h)) = (
@@ -86424,38 +88450,46 @@ fn drive_coop_peer_ped_locomotion(
     let live_vel = read_entity_velocity_direct(base, rvas, ped_ptr).unwrap_or([0.0; 3]);
     let proxy_horiz_speed = live_vel[0].hypot(live_vel[1]);
     let proxy_making_progress = proxy_horiz_speed.is_finite() && proxy_horiz_speed >= 0.35;
-    let is_stationary_trapped = horiz_speed.is_finite()
-        && dist.is_finite()
+    // `v4.3.2` (`GH #197`): Drive hysteresis, catch-up, and stuck-in-place detection from 2D
+    // `horiz_dist` (NOT 3D `dist`, which includes `dz_abs 0.45..0.65 m` preserved by grounded Z!),
+    // and increment `stationary_stuck_ticks` whenever remote is stationary and `horiz_dist` is NOT
+    // actively decreasing (catches uneven-surface/curb pacing even when `proxy_horiz_speed >= 0.35`)!
+    let remote_stationary = horiz_speed.is_finite()
+        && horiz_dist.is_finite()
         && horiz_speed < 0.12
-        && (action_flags & LOCO_MASK) == 0
-        && (0.45..=2.0).contains(&dist)
-        && !proxy_making_progress;
+        && (action_flags & LOCO_MASK) == 0;
     let (was_moving, prev_blend_tier, stationary_stuck_ticks, was_swimming) = COOP_PEER_LOCO_STATE
         .try_lock()
         .ok()
         .and_then(|mut loco| {
             loco.iter_mut().find(|e| e.peer_id == peer_id).map(|e| {
-                if is_stationary_trapped {
+                let shrinking =
+                    e.last_horiz_dist.is_finite() && horiz_dist + 0.03 < e.last_horiz_dist;
+                let trapped_now = remote_stationary
+                    && (0.45..=2.0).contains(&horiz_dist)
+                    && (!proxy_making_progress || !shrinking);
+                if trapped_now {
                     e.stationary_stuck_ticks = e.stationary_stuck_ticks.saturating_add(1);
                 } else {
                     e.stationary_stuck_ticks = 0;
                 }
+                e.last_horiz_dist = horiz_dist;
                 (e.was_moving, e.last_blend_tier, e.stationary_stuck_ticks, e.was_swimming)
             })
         })
         .unwrap_or((false, 0, 0, false));
     let stuck_walk_clear =
-        should_clear_stuck_walk_in_place(horiz_speed, action_flags, dist, stationary_stuck_ticks);
+        should_clear_stuck_walk_in_place(horiz_speed, action_flags, horiz_dist, stationary_stuck_ticks);
     let (desired_blend, blend_tier) = quantize_coop_ped_move_blend(
         action_flags,
         horiz_speed,
-        dist,
+        horiz_dist,
         crouched,
         prone,
         prev_blend_tier,
     );
     let sprinting = blend_tier == 4;
-    let mode = classify_coop_ped_locomotion_hysteresis(desired_blend, dist, dz_abs, was_moving);
+    let mode = classify_coop_ped_locomotion_hysteresis(desired_blend, horiz_dist, dz_abs, was_moving);
     let now_inst = Instant::now();
 
     // Mode 2: Severe desync (> 12.0 m or > 2.5 m vertical): clean native warp + portal refresh + reset loco cache!
@@ -86708,6 +88742,7 @@ fn drive_coop_peer_ped_locomotion(
                     last_blend_tier: 0,
                     stationary_stuck_ticks: 0,
                     was_swimming: true,
+                    last_horiz_dist: horiz_dist,
                 });
             }
         }
@@ -86860,6 +88895,7 @@ fn drive_coop_peer_ped_locomotion(
                     last_blend_tier: eff_tier,
                     stationary_stuck_ticks: 0,
                     was_swimming: false,
+                    last_horiz_dist: horiz_dist,
                 });
                 should_issue = true;
                 tier_changed = true;
@@ -86961,7 +88997,15 @@ fn drive_coop_peer_ped_locomotion(
     // `move_blend = 1.0`, `pos = target_pos`, `target_heading_deg = target_heading`) so the remote
     // character plants real footsteps and stops naturally at `target_pos` instead of `SetMatrix` sliding!
     const CATCHUP_BLEND_TIER: u8 = 0x40;
-    if should_use_natural_footstep_catchup(mode, dist, stuck_walk_clear, has_go_task, combat_busy)
+    if should_use_natural_footstep_catchup_2d(
+        mode,
+        horiz_dist,
+        horiz_speed,
+        action_flags,
+        stuck_walk_clear,
+        has_go_task,
+        combat_busy,
+    )
         && let Some(ped_h) = get_entity_script_handle(base, rvas, ped_ptr)
     {
         let mut should_issue = false;
@@ -86993,6 +89037,7 @@ fn drive_coop_peer_ped_locomotion(
                     last_blend_tier: CATCHUP_BLEND_TIER,
                     stationary_stuck_ticks: 0,
                     was_swimming: false,
+                    last_horiz_dist: horiz_dist,
                 });
                 should_issue = true;
             }
@@ -87332,6 +89377,7 @@ fn drive_world_sync_npc_locomotion(
                     last_vel_dir: vel_dir,
                     last_blend_tier: blend_tier.max(1),
                     stationary_stuck_ticks: 0,
+                    last_horiz_dist: dist_xy,
                     was_swimming: false,
                 });
                 should_issue = true;
@@ -89190,28 +91236,6 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     } else if horiz_speed >= 0.35 {
         action_flags |= crate::coop::ACT_WALK;
     }
-    let native_aiming = (rvas.fn_is_ped_aiming != 0 && {
-        let is_aim: extern "system" fn(u64) -> u8 =
-            unsafe { std::mem::transmute((base + rvas.fn_is_ped_aiming) as usize) };
-        is_aim(ped) != 0
-    }) || (rvas.fn_is_player_free_aiming != 0 && {
-        let is_fa: extern "system" fn(i32) -> u8 =
-            unsafe { std::mem::transmute((base + rvas.fn_is_player_free_aiming) as usize) };
-        is_fa(0) != 0
-    });
-    let aiming_now = native_aiming || is_player_aiming_firearm(base, rvas, ped);
-    if aiming_now {
-        action_flags |= crate::coop::ACT_AIM;
-    }
-    let is_reloading = rvas.fn_is_ped_reloading != 0
-        && get_entity_script_handle(base, rvas, ped).is_some_and(|ped_h| {
-            let is_rel: extern "system" fn(*const trainer::ScriptHandle) -> u8 =
-                unsafe { std::mem::transmute((base + rvas.fn_is_ped_reloading) as usize) };
-            is_rel(&ped_h) != 0
-        });
-    if is_reloading {
-        action_flags |= crate::coop::ACT_RELOAD;
-    }
     let local_reset_lo = read_ped_reset_flags_low_byte(base, rvas, ped);
     let weapon_hash = if rvas.fn_get_selected_ped_weapon != 0 {
         let get_sel: extern "system" fn(u64) -> u32 =
@@ -89233,6 +91257,30 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     };
     let is_melee_wep_local =
         is_local_melee_weapon_or_unarmed(weapon_hash, rvas.weapon_unarmed_human, local_wep_group);
+    let native_aiming = (rvas.fn_is_ped_aiming != 0 && {
+        let is_aim: extern "system" fn(u64) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_is_ped_aiming) as usize) };
+        is_aim(ped) != 0
+    }) || (rvas.fn_is_player_free_aiming != 0 && {
+        let is_fa: extern "system" fn(i32) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_is_player_free_aiming) as usize) };
+        is_fa(0) != 0
+    });
+    // `v4.3.2` (`GH #197`): Gate `ACT_AIM` on `!is_melee_wep_local` so unarmed LT/RMB lock-on NEVER
+    // broadcasts firearm aiming IK to remote peers!
+    let aiming_now = !is_melee_wep_local && (native_aiming || is_player_aiming_firearm(base, rvas, ped));
+    if aiming_now {
+        action_flags |= crate::coop::ACT_AIM;
+    }
+    let is_reloading = rvas.fn_is_ped_reloading != 0
+        && get_entity_script_handle(base, rvas, ped).is_some_and(|ped_h| {
+            let is_rel: extern "system" fn(*const trainer::ScriptHandle) -> u8 =
+                unsafe { std::mem::transmute((base + rvas.fn_is_ped_reloading) as usize) };
+            is_rel(&ped_h) != 0
+        });
+    if is_reloading {
+        action_flags |= crate::coop::ACT_RELOAD;
+    }
     let native_melee = rvas.fn_is_ped_in_melee_combat != 0 && {
         let is_mel: extern "system" fn(u64) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_is_ped_in_melee_combat) as usize) };
@@ -90215,6 +92263,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     seat_idx,
                     eff_model,
                     peer.interp_veh_pos,
+                    peer.seat_idx,
+                    peer.ride_host_peer_id,
+                    my_peer_id,
                 ) || (peer.spawned_ped_ptr > 0x10000
                     && read_ped_vehicle_ptr(base, rvas, peer.spawned_ped_ptr).is_some_and(|cv| {
                         cv != veh_ptr
@@ -91203,35 +93254,59 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 && v_ptr > 0x10000
                 && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v_ptr)
             {
-                if rvas.fn_clear_ped_tasks != 0 {
-                    let clr: extern "system" fn(u64) =
-                        unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
-                    clr(ped);
-                }
-                ensure_warped_vehicle_ready(base, rvas, v_ptr);
-                let (live_occ, max_seats) = read_veh_occupied_seats_mask(base, rvas, v_ptr, &[ped]);
-                let resolved = crate::coop::resolve_conflict_free_passenger_seat(
-                    seat_hint.clamp(1, 15) as i8,
-                    live_occ,
-                    max_seats,
-                );
-                let seat = if resolved >= 1 {
-                    i32::from(resolved)
-                } else {
-                    find_first_free_passenger_seat(base, rvas, v_ptr)
-                };
-                // Warp directly into the conflict-free seat FIRST so we never collide with a Story
-                // NPC (e.g. front-right companion) or another passenger, falling back to engine scan.
-                let boarded = warp_local_ped_into_vehicle(base, rvas, v_ptr, seat)
-                    || seat_ped_in_any_passenger_seat(base, rvas, ped, v_ptr);
-                if boarded && read_ped_vehicle_ptr(base, rvas, ped) == Some(v_ptr) {
-                    crate::coop::set_ride_along_peer(peer_id);
-                    local_veh = v_ptr;
-                } else if rvas.fn_clear_ped_tasks_both != 0 {
-                    let clr_both: extern "system" fn(u64, u8, u8) = unsafe {
-                        std::mem::transmute((base + rvas.fn_clear_ped_tasks_both) as usize)
+                // `v4.3.2` (Idle Motorbike / Proximity False Passenger): if a closer non-peer
+                // vehicle (e.g. player's own parked motorbike/car) stands nearer than `v_ptr`,
+                // let native `F` enter the closer vehicle instead of hijacking into the peer's!
+                let peer_v_dist = trainer::read_entity_basis_and_pos(v_ptr, rvas)
+                    .map(|(_, _, _, vp)| {
+                        ((vp[0] - pos[0]).powi(2) + (vp[1] - pos[1]).powi(2) + (vp[2] - pos[2]).powi(2))
+                            .sqrt()
+                    })
+                    .unwrap_or(4.5);
+                let nearest_non_peer_dist = trainer::find_nearby_entities_in_pool(
+                    base,
+                    rvas,
+                    rvas.vehicle_pool,
+                    pos,
+                    4.5,
+                    &[v_ptr],
+                    8,
+                )
+                .into_iter()
+                .filter(|&(_, cand_v)| !live_peer_vehs.iter().any(|&(_, pvp)| pvp == cand_v))
+                .map(|(d, _)| d)
+                .reduce(f32::min);
+                if !should_skip_peer_veh_board_for_closer_veh(peer_v_dist, nearest_non_peer_dist) {
+                    if rvas.fn_clear_ped_tasks != 0 {
+                        let clr: extern "system" fn(u64) =
+                            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+                        clr(ped);
+                    }
+                    ensure_warped_vehicle_ready(base, rvas, v_ptr);
+                    let (live_occ, max_seats) = read_veh_occupied_seats_mask(base, rvas, v_ptr, &[ped]);
+                    let resolved = crate::coop::resolve_conflict_free_passenger_seat(
+                        seat_hint.clamp(1, 15) as i8,
+                        live_occ,
+                        max_seats,
+                    );
+                    let seat = if resolved >= 1 {
+                        i32::from(resolved)
+                    } else {
+                        find_first_free_passenger_seat(base, rvas, v_ptr)
                     };
-                    clr_both(ped, 1, 1);
+                    // Warp directly into the conflict-free seat FIRST so we never collide with a Story
+                    // NPC (e.g. front-right companion) or another passenger, falling back to engine scan.
+                    let boarded = warp_local_ped_into_vehicle(base, rvas, v_ptr, seat)
+                        || seat_ped_in_any_passenger_seat(base, rvas, ped, v_ptr);
+                    if boarded && read_ped_vehicle_ptr(base, rvas, ped) == Some(v_ptr) {
+                        crate::coop::set_ride_along_peer(peer_id);
+                        local_veh = v_ptr;
+                    } else if rvas.fn_clear_ped_tasks_both != 0 {
+                        let clr_both: extern "system" fn(u64, u8, u8) = unsafe {
+                            std::mem::transmute((base + rvas.fn_clear_ped_tasks_both) as usize)
+                        };
+                        clr_both(ped, 1, 1);
+                    }
                 }
             }
         } else if cur_ride_peer != 0 && seat_idx >= 1 {
@@ -92276,6 +94351,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     seat_idx,
                     peer.veh_model,
                     peer.interp_veh_pos,
+                    peer.seat_idx,
+                    peer.ride_host_peer_id,
+                    my_peer_id,
                 ) {
                     let seat_pref = if peer.seat_idx >= 1 {
                         i32::from(peer.seat_idx)
@@ -92430,6 +94508,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 // so the friend walks up, opens the door, and climbs in naturally; fall back to instant
                 // seat warp immediately if the driver accelerates `>= 3.0 m/s`, moves `> 8.0 m`, or `180`
                 // ticks (3.0 s) elapse!
+                let is_bound_story_partner =
+                    p_ptr > 0x10000 && p_ptr == COOP_STORY_PARTNER_BOUND_PED.load(Ordering::Acquire);
                 let mut natural_entering = false;
                 if !wrong_seat
                     && !seated_shared
@@ -92445,7 +94525,14 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     .sqrt();
                     let sv_speed = read_entity_velocity_direct(base, rvas, shared_veh)
                         .map_or_else(|| peer.vel[0].hypot(peer.vel[1]), |v| v[0].hypot(v[1]));
-                    if let Ok(mut bs) = COOP_PEER_BOARDING_SINCE.try_lock() {
+                    // `v4.3.2` (`[Partner][PSG]` car roof fix): skip door walk-up for a bound Story
+                    // Partner whenever the car is already rolling (`sv_speed > 0.5`), and ALWAYS clear
+                    // `PCF 41` (`DontEnterVehiclesInPlayersGroup`) + `PCF 223` (`DontEnterLeadersVehicle`)
+                    // alongside `298/368/369/47` so `CTaskEnterVehicle` never aborts mid-climb!
+                    let allow_natural_now = !(is_bound_story_partner && sv_speed > 0.5);
+                    if allow_natural_now
+                        && let Ok(mut bs) = COOP_PEER_BOARDING_SINCE.try_lock()
+                    {
                         if let Some(&(_, _, _, start_t, _)) = bs.iter().find(|&&(id, pp, vp, _, ent)| {
                             id == peer.peer_id && pp == p_ptr && vp == shared_veh && ent
                         }) {
@@ -92459,6 +94546,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                                 bs.retain(|(id, _, _, _, _)| *id != peer.peer_id);
                             }
                         } else if should_use_natural_passenger_entry(sv_dist, sv_speed, 0) {
+                            set_ped_config_flag(base, rvas, p_ptr, 41, false);
+                            set_ped_config_flag(base, rvas, p_ptr, 223, false);
                             set_ped_config_flag(base, rvas, p_ptr, PCF_DISABLE_VEHICLE_TRANSITIONS, false);
                             set_ped_config_flag(base, rvas, p_ptr, 368, false);
                             set_ped_config_flag(base, rvas, p_ptr, 369, false);
@@ -92476,9 +94565,21 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     if let Ok(mut bs) = COOP_PEER_BOARDING_SINCE.try_lock() {
                         bs.retain(|(id, _, _, _, _)| *id != peer.peer_id);
                     }
+                    set_ped_config_flag(base, rvas, p_ptr, 41, false);
+                    set_ped_config_flag(base, rvas, p_ptr, 223, false);
                     set_ped_config_flag(base, rvas, p_ptr, PCF_DISABLE_VEHICLE_TRANSITIONS, false);
+                    set_ped_config_flag(base, rvas, p_ptr, 368, false);
+                    set_ped_config_flag(base, rvas, p_ptr, 369, false);
                     set_ped_config_flag(base, rvas, p_ptr, 47, false);
-                    if rvas.fn_clear_ped_tasks != 0 {
+                    if read_ped_vehicle_ptr(base, rvas, p_ptr).is_some() {
+                        detach_ped_from_vehicle(base, rvas, p_ptr);
+                    }
+                    if rvas.fn_clear_ped_tasks_both != 0 {
+                        let clr_both: extern "system" fn(u64, u8, u8) = unsafe {
+                            std::mem::transmute((base + rvas.fn_clear_ped_tasks_both) as usize)
+                        };
+                        clr_both(p_ptr, 1, 1);
+                    } else if rvas.fn_clear_ped_tasks != 0 {
                         let clr: extern "system" fn(u64) =
                             unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
                         clr(p_ptr);
@@ -93734,8 +95835,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 let stopped_from_moving_aim =
                     prev_moving_aim && !aim_handled_by_loco && (remote_aim || remote_fire);
                 // Replay stationary remote aiming/shooting IK cleanly when NOT already driven by
-                // `TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD`!
+                // `TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD` — strictly gated on equipped firearm
+                // (`v4.3.2` `GH #197`) so unarmed lock-on never raises an invisible gun!
+                let remote_has_firearm =
+                    is_remote_weapon_aimable_firearm(peer.weapon_hash, rvas.weapon_unarmed_human);
                 if !aim_handled_by_loco
+                    && remote_has_firearm
                     && (should_aim_ik
                         || stopped_from_moving_aim
                         || ((remote_aim || remote_fire) && !prev_aiming))
@@ -101871,10 +103976,6 @@ fn step_partner_protagonist_god_mode(base: u64, rvas: &RvaTable, enabled: bool, 
     }
 }
 
-fn start_appearance_swap(base: u64, rvas: &RvaTable, donor_hash64: u64, variant_idx: u32) {
-    start_appearance_swap_internal(base, rvas, donor_hash64, variant_idx, 0, false);
-}
-
 fn start_appearance_swap_ex(
     base: u64,
     rvas: &RvaTable,
@@ -103320,8 +105421,18 @@ fn update_cam_cutscene_phone_suspend(base: u64, rvas: &RvaTable, tick: u64) {
         flag_script_dir,
         flag_tp_follow_dom,
     );
+    let fp_scripted_or_interaction = is_fp_scripted_or_interaction_cam(
+        cutscene_or_phone,
+        dom_dir,
+        gp_dir,
+        anim_scene_dir,
+        active_dirs,
+        flag_cut_cin,
+        flag_script_dir,
+    );
     CAM_SUSPEND_FOR_CUTSCENE_OR_PHONE.store(real_cutscene_or_phone, Ordering::Release);
     TP_CAM_AUTO_PAUSED_AIM_SCOPE.store(scripted_or_interaction || aim_scope_paused, Ordering::Release);
+    CAM_FP_SCRIPTED_OR_INTERACTION.store(fp_scripted_or_interaction, Ordering::Release);
     CAM_IS_NATIVE_FP_ACTIVE.store(effective_native_fp, Ordering::Relaxed);
     CAM_FP_SCOPE_ACTIVE.store(fp_scope_active, Ordering::Release);
 }
@@ -106366,8 +108477,16 @@ fn step_host_story_partner_bridge_for_peer(
                     0,
                 );
             } else if tick % 30 == 0 {
-                // Periodically re-assert Buddy-AI-off PCFs so RAGE companion AI never fights Guest poses!
-                apply_story_partner_buddy_ai_off(base, rvas, pp);
+                // `v4.3.2` (`[Partner][PSG]` roof fix): Pause periodic `PCF 41/223/298` re-assert
+                // while `COOP_PEER_BOARDING_SINCE` is active so companion flags never cancel an
+                // in-progress vehicle door entry!
+                let boarding_active = COOP_PEER_BOARDING_SINCE
+                    .try_lock()
+                    .map(|bs| bs.iter().any(|&(id, _, _, _, _)| id == peer.peer_id))
+                    .unwrap_or(false);
+                if !boarding_active {
+                    apply_story_partner_buddy_ai_off(base, rvas, pp);
+                }
             }
 
             // Invariant 3: Damage-proof while Guest #1 is alive; explicitly mirror real Guest #1 death!
@@ -106384,8 +108503,14 @@ fn step_host_story_partner_bridge_for_peer(
                 call_damage_proof(base, rvas, pp, true);
             }
 
-            // Invariant 4: Detect scripted partner teleport (`> 4.0 m` displacement before writing Guest pose)!
-            if tick >= br.warp_pause_until_tick
+            // Invariant 4: Detect scripted partner teleport (`> 4.0 m` displacement before writing Guest pose),
+            // skipping whenever the partner is already riding inside `local_veh` (high-speed driving hitch
+            // displacement > 4 m MUST NOT fire false `PARTNER_CTRL_SCRIPT_WARP`!).
+            let seated_in_local_veh = peer.in_vehicle
+                && local_veh > 0x10000
+                && read_ped_vehicle_ptr(base, rvas, pp) == Some(local_veh);
+            if !seated_in_local_veh
+                && tick >= br.warp_pause_until_tick
                 && let Some((_, _, _, live_pos)) = trainer::read_entity_basis_and_pos(pp, rvas)
             {
                 let peer_target = if peer.in_vehicle {
@@ -108389,7 +110514,9 @@ fn enumerate_mission_script_objects(
         {
             continue;
         }
-        // Exclude attached weapon/held objects (attachment extension pointer non-null at `+0x50` or low dist to ped hands).
+        // Exclude attached weapon / held objects (`v4.3.2` 50x duplicate mission object fix):
+        // skip any object matching a nearby ped's equipped/holstered weapon `CObject*` or carried
+        // tightly (`<= 0.45 m`) while moving at the same velocity as a nearby ped.
         let model_hash64 = read_entity_model_hash64(ent);
         if model_hash64 == 0 {
             continue;
@@ -108401,6 +110528,53 @@ fn enumerate_mission_script_objects(
             (pos[0] - a[0]).powi(2) + (pos[1] - a[1]).powi(2) + (pos[2] - a[2]).powi(2) <= max_d2
         });
         if !near_any {
+            continue;
+        }
+        let obj_vel = read_entity_velocity_direct(base, rvas, ent).unwrap_or([0.0; 3]);
+        let near_peds = trainer::find_nearby_entities_in_pool(
+            base,
+            rvas,
+            rvas.ped_pool,
+            pos,
+            1.6,
+            &[],
+            4,
+        );
+        let is_attached_to_ped = near_peds.iter().any(|&(pd, near_p)| {
+            if pd <= 0.45
+                && let Some(pv) = read_entity_velocity_direct(base, rvas, near_p)
+            {
+                let p_spd = (pv[0] * pv[0] + pv[1] * pv[1] + pv[2] * pv[2]).sqrt();
+                let dv = ((obj_vel[0] - pv[0]).powi(2)
+                    + (obj_vel[1] - pv[1]).powi(2)
+                    + (obj_vel[2] - pv[2]).powi(2))
+                .sqrt();
+                if p_spd > 0.30 && dv < 0.35 {
+                    return true;
+                }
+            }
+            if rvas.fn_resolve_slot_weapon_obj != 0
+                && rvas.fn_get_ped_weapon_mgr != 0
+                && let Some(peid) = trainer::safe_read::<u32>((near_p + rvas.ped_entity_id) as usize)
+                && peid != 0
+            {
+                let get_wm: extern "system" fn(u32) -> u64 =
+                    unsafe { std::mem::transmute((base + rvas.fn_get_ped_weapon_mgr) as usize) };
+                let wm = get_wm(peid);
+                if wm > 0x10000 {
+                    let res_obj: extern "system" fn(u64, u32) -> u64 = unsafe {
+                        std::mem::transmute((base + rvas.fn_resolve_slot_weapon_obj) as usize)
+                    };
+                    for slot in 0u32..4 {
+                        if res_obj(wm, slot) == ent {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        });
+        if is_attached_to_ped {
             continue;
         }
         let (yaw, pitch, roll) = extract_yaw_pitch_roll_from_basis(right, fwd, up);
@@ -108457,6 +110631,24 @@ fn step_host_mission_objects_sync(base: u64, rvas: &RvaTable, anchors: &[[f32; 3
     let _ = crate::coop::send_story_mission_objects(seq, &objs);
 }
 
+/// Pure `v4.3.2` (50x duplicate mission object fix): guards async `fn_create_object_direct`
+/// spawning with a 60-tick async locate window and max `2` spawn attempts per `GuestMissionObjectSlot`.
+#[inline]
+pub(crate) fn should_spawn_guest_mission_object(
+    ent_ptr: u64,
+    pending_spawn_tick: u64,
+    now_tick: u64,
+    spawn_attempts: u8,
+) -> bool {
+    if ent_ptr > 0x10000 || spawn_attempts >= 2 {
+        return false;
+    }
+    if pending_spawn_tick != 0 && now_tick.saturating_sub(pending_spawn_tick) < 60 {
+        return false;
+    }
+    true
+}
+
 fn apply_guest_mission_objects(
     base: u64,
     rvas: &RvaTable,
@@ -108474,14 +110666,15 @@ fn apply_guest_mission_objects(
     };
     let destroy_ent: Option<extern "system" fn(u64, u8)> = (rvas.fn_destroy_entity != 0)
         .then(|| unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) });
-    // Despawn objects no longer in Host's mission object list.
+    // Despawn Guest-spawned objects no longer in Host's mission object list (NEVER destroy adopted world props!).
     slots.retain_mut(|s| {
         let keep = objects.iter().any(|o| o.net_id == s.net_id && o.model_hash64 == s.model_hash64);
         if !keep {
             if s.str_tok != 0 {
                 release_str_request(base, rvas, &mut s.str_tok);
             }
-            if s.ent_ptr > 0x10000
+            if s.owned_by_guest
+                && s.ent_ptr > 0x10000
                 && trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, s.ent_ptr)
                 && let Some(del) = destroy_ent
             {
@@ -108516,17 +110709,72 @@ fn apply_guest_mission_objects(
                 str_tok: 0,
                 last_flags: o.flags,
                 last_seen_tick: tick,
+                pending_spawn_tick: 0,
+                pre_existing: Vec::new(),
+                spawn_attempts: 0,
+                owned_by_guest: false,
             });
             slots.len() - 1
         };
+        let owned_ptrs: Vec<u64> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (i != slot_idx && s.ent_ptr > 0x10000).then_some(s.ent_ptr))
+            .collect();
         let slot = &mut slots[slot_idx];
         slot.last_seen_tick = tick;
         if slot.ent_ptr > 0x10000
             && !trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, slot.ent_ptr)
         {
             slot.ent_ptr = 0;
+            slot.owned_by_guest = false;
         }
         if slot.ent_ptr <= 0x10000 {
+            // 1. If an async `fn_create_object_direct` is already in flight, poll `object_pool`
+            //    for the newly created entity for up to 60 ticks instead of re-spawning duplicates!
+            if slot.pending_spawn_tick != 0 {
+                let post =
+                    trainer::collect_objects_in_pool_by_hash(base, rvas, o.pos, 4.0, o.model_hash64);
+                if let Some(&new_ent) = post
+                    .iter()
+                    .find(|p| !slot.pre_existing.contains(p) && !owned_ptrs.contains(p))
+                {
+                    slot.ent_ptr = new_ent;
+                    slot.owned_by_guest = true;
+                    slot.pending_spawn_tick = 0;
+                    slot.pre_existing.clear();
+                    if slot.str_tok != 0 {
+                        release_str_request(base, rvas, &mut slot.str_tok);
+                    }
+                    continue;
+                }
+                if tick.saturating_sub(slot.pending_spawn_tick) < 60 {
+                    continue;
+                }
+                slot.pending_spawn_tick = 0;
+                slot.pre_existing.clear();
+            }
+            // 2. First adopt any unowned pre-existing matching world prop (`<= 2.5 m`) so Guest
+            //    never spawns a duplicate couch/tow-cart on top of the local world prop!
+            let existing_near =
+                trainer::collect_objects_in_pool_by_hash(base, rvas, o.pos, 2.5, o.model_hash64);
+            if let Some(&adopt_ent) = existing_near.iter().find(|p| !owned_ptrs.contains(p)) {
+                slot.ent_ptr = adopt_ent;
+                slot.owned_by_guest = false;
+                if slot.str_tok != 0 {
+                    release_str_request(base, rvas, &mut slot.str_tok);
+                }
+                continue;
+            }
+            // 3. Respect max 2 async spawn attempts per slot.
+            if !should_spawn_guest_mission_object(
+                slot.ent_ptr,
+                slot.pending_spawn_tick,
+                tick,
+                slot.spawn_attempts,
+            ) {
+                continue;
+            }
             let mid = resolve_model_id_any(base, rvas, o.model_hash64);
             if (mid & 0x3F_FFFF) == 0x3F_FFFF {
                 continue;
@@ -108565,14 +110813,22 @@ fn apply_guest_mission_objects(
             params.raw[0x6c..0x70].fill(0);
             params.raw[0x91] |= 1;
             let z = [0u64; 4];
+            slot.spawn_attempts = slot.spawn_attempts.saturating_add(1);
             if create_direct(&mut params, &z, &z, &z, &z) != -1 {
                 let post =
                     trainer::collect_objects_in_pool_by_hash(base, rvas, o.pos, 4.0, o.model_hash64);
-                if let Some(&new_ent) = post.iter().find(|p| !pre_existing.contains(p)) {
+                if let Some(&new_ent) = post
+                    .iter()
+                    .find(|p| !pre_existing.contains(p) && !owned_ptrs.contains(p))
+                {
                     slot.ent_ptr = new_ent;
+                    slot.owned_by_guest = true;
                     if slot.str_tok != 0 {
                         release_str_request(base, rvas, &mut slot.str_tok);
                     }
+                } else {
+                    slot.pending_spawn_tick = tick.max(1);
+                    slot.pre_existing = pre_existing;
                 }
             }
         } else if let Some((_, _, _, cur_p)) = trainer::read_entity_basis_and_pos(slot.ent_ptr, rvas)
@@ -108626,7 +110882,8 @@ fn clear_guest_mission_objects(base: u64, rvas: &RvaTable) {
             if s.str_tok != 0 && base > 0x10000 {
                 release_str_request(base, rvas, &mut s.str_tok);
             }
-            if s.ent_ptr > 0x10000
+            if s.owned_by_guest
+                && s.ent_ptr > 0x10000
                 && base > 0x10000
                 && trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, s.ent_ptr)
                 && let Some(del) = destroy_ent
@@ -109368,11 +111625,23 @@ pub(crate) fn smooth_angle_deg_step(cur_deg: f32, target_deg: f32, dt_s: f32, ra
     out
 }
 
-/// Wave 10 (`#1277` §2 Boat & Guest-Spawned Vehicle Duplication Fix):
-/// Returns `true` when the local player is actively driving a live vehicle/boat matching
-/// `peer_veh_model` within `<= 6.5 m` of `peer_veh_pos`, suppressing any duplicate proxy spawn
-/// and binding the remote peer cleanly into `local_veh`!
+/// Pure `v4.3.2` (Idle Motorbike / Proximity False Passenger): on `F`-press, skip hijacking into
+/// a peer's vehicle whenever a non-peer vehicle (e.g. player's own motorbike) is strictly closer!
 #[inline]
+pub(crate) fn should_skip_peer_veh_board_for_closer_veh(
+    peer_veh_dist: f32,
+    nearest_non_peer_dist: Option<f32>,
+) -> bool {
+    nearest_non_peer_dist.is_some_and(|d| d.is_finite() && peer_veh_dist.is_finite() && d + 0.15 < peer_veh_dist)
+}
+
+/// Wave 10 (`#1277` §2) + `v4.3.2` (Idle Motorbike / Proximity False Passenger Fix):
+/// Returns `true` ONLY when the local player is actively driving a matching vehicle within `<= 6.5 m`
+/// AND the remote peer is actually riding as a passenger (`peer_seat_idx > 0`) OR explicitly riding
+/// with us (`peer_ride_host_peer_id == my_peer_id`) — NEVER hijacking an independent driver on the
+/// same motorbike/car model!
+#[inline]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn should_bind_peer_to_local_vehicle_no_dup(
     local_veh: u64,
     local_veh_model: u64,
@@ -109380,8 +111649,14 @@ pub(crate) fn should_bind_peer_to_local_vehicle_no_dup(
     local_seat_idx: i8,
     peer_veh_model: u64,
     peer_veh_pos: [f32; 3],
+    peer_seat_idx: i8,
+    peer_ride_host_peer_id: u32,
+    my_peer_id: u32,
 ) -> bool {
     const BOAT_VEH_DEDUP_DIST_SQ: f32 = 6.5 * 6.5;
+    if peer_seat_idx <= 0 && (my_peer_id == 0 || peer_ride_host_peer_id != my_peer_id) {
+        return false;
+    }
     if local_veh <= 0x10000
         || local_seat_idx > 0
         || local_veh_model == 0
@@ -111863,6 +114138,59 @@ fn step_pending_deferred_post_swap_outfit(base: u64, rvas: &RvaTable) {
         return;
     }
     apply_saved_outfit_full_for_ped_ex(base, rvas, ped, j.outfit, &[], true);
+}
+
+/// Applies captured donor NPC MetaPed parts + native scale ~18 ticks after `start_appearance_swap_full`
+/// finishes committing so `Copy Nearest NPC` (`GH #200`) reproduces the exact donor NPC's worn
+/// clothing/hair/accessories and physique cleanly!
+fn step_pending_donor_npc_copy_overlay(base: u64, rvas: &RvaTable) {
+    let job = {
+        let Ok(mut g) = PENDING_DONOR_NPC_COPY_OVERLAY.try_lock() else {
+            return;
+        };
+        let Some(p) = g.as_mut() else {
+            HAS_PENDING_DONOR_NPC_COPY_OVERLAY.store(false, Ordering::Release);
+            return;
+        };
+        if HAS_PENDING_APPEARANCE.load(Ordering::Acquire) {
+            if p.wait_stream_ticks > 1 {
+                p.wait_stream_ticks -= 1;
+                return;
+            }
+            HAS_PENDING_DONOR_NPC_COPY_OVERLAY.store(false, Ordering::Release);
+            *g = None;
+            return;
+        }
+        if p.ticks_left > 1 {
+            p.ticks_left -= 1;
+            return;
+        }
+        HAS_PENDING_DONOR_NPC_COPY_OVERLAY.store(false, Ordering::Release);
+        g.take()
+    };
+    let Some(j) = job else {
+        return;
+    };
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if !ped_has_metaped(base, rvas, ped) {
+        return;
+    }
+    if !j.parts.is_empty() {
+        if let Ok(mut q) = METAPED_ITEM_QUEUE.try_lock() {
+            q.clear();
+            METAPED_QUEUE_LEN.store(0, Ordering::Relaxed);
+        }
+        for p in &j.parts {
+            if p.item_hash != 0 {
+                enqueue_metaped_item_on_main_ex(base, rvas, p.item_hash, p.var_hash, false, true);
+            }
+        }
+    }
+    if let Some(scale) = j.donor_scale {
+        let _ = apply_ped_native_scale_metab(base, rvas, ped, scale, false);
+    }
 }
 
 /// Pure `v4.2.3` (`GH #102`) filter deciding whether a `g_CatalogPriceDb` 8-byte `CostEntry`
@@ -114661,9 +116989,11 @@ mod tests {
         let mut decoy_svc = vec![0u8; 0x20];
         decoy_svc[0x00..0x08].copy_from_slice(&0xDEAD_BEEF_CAFE_0001u64.to_le_bytes());
 
-        let mut mrs_svc = vec![0u8; 0x20];
+        let mut mrs_svc = vec![0u8; 0x40];
         mrs_svc[0x00..0x08].copy_from_slice(&raw_type_addr.to_le_bytes());
         mrs_svc[0x08] = 0; // m_isDisabled == false
+        let mrs_di_stub: u64 = 0x0000_0200_1234_5678;
+        mrs_svc[0x10..0x18].copy_from_slice(&mrs_di_stub.to_le_bytes()); // initialized DI service field
         MOCK_MRS_PTR.store(mrs_svc.as_ptr() as u64, Ordering::SeqCst);
 
         let mut arr_obj = vec![0u8; 0x40];
@@ -121404,7 +123734,7 @@ mod tests {
         let stepped = smooth_angle_deg_step(175.0, -175.0, 1.0 / 60.0, 10.0);
         assert!(stepped > 175.0 || stepped < -175.0, "shortest arc across +-180 must not spin backwards: {stepped}");
 
-        // 5. Boat & Guest-Spawned Vehicle Duplication Fix (`sacreddddd.`)!
+        // 5. Boat & Guest-Spawned Vehicle Duplication Fix (`sacreddddd.`) + `v4.3.2` Idle Motorbike Guard!
         let boat_model = 0xB0A7_1234_5678_9ABCu64;
         assert!(should_bind_peer_to_local_vehicle_no_dup(
             0x4000_0010,
@@ -121413,6 +123743,20 @@ mod tests {
             0,
             boat_model,
             [14.5, 22.0, 1.0],
+            1, // passenger!
+            1,
+            1,
+        ));
+        assert!(!should_bind_peer_to_local_vehicle_no_dup(
+            0x4000_0010,
+            boat_model,
+            Some([10.0, 20.0, 1.0]),
+            0,
+            boat_model,
+            [11.0, 20.0, 1.0],
+            0, // independent driver on same bike/car model -> MUST NOT hijack!
+            0,
+            1,
         ));
         assert!(!should_bind_peer_to_local_vehicle_no_dup(
             0x4000_0010,
@@ -121421,6 +123765,9 @@ mod tests {
             1, // passenger must not suppress driver vehicle
             boat_model,
             [11.0, 20.0, 1.0],
+            1,
+            1,
+            1,
         ));
         assert!(!should_bind_peer_to_local_vehicle_no_dup(
             0x4000_0010,
@@ -121429,6 +123776,9 @@ mod tests {
             0,
             boat_model,
             [25.0, 20.0, 1.0], // > 6.5 m away
+            1,
+            1,
+            1,
         ));
         let boat_cands = [
             (0x4000_0020u64, boat_model, 6.2f32, false), // boat hull within 6.5 m -> MUST adopt!
@@ -121591,7 +123941,7 @@ mod tests {
         assert_eq!(eval_tp_cam_auto_pause_flags(true, false, 100, 100, 1, 0, 1, 0, 0, 1, 0, false), (false, true)); // ATM/script cam
         assert_eq!(eval_tp_cam_auto_pause_flags(true, false, 100, 100, 1, 0, 0, 0, 0, 1, 1, false), (false, true)); // R3 scope `[+0xbef]`
         assert_eq!(eval_tp_cam_auto_pause_flags(true, false, 100, 100, 1, 0, 0, 0, 1, 1, 0, false), (false, true)); // 1P shooter aim
-        assert_eq!(eval_tp_cam_auto_pause_flags(true, false, 100, 100, 1, 0, 0, 0, 0, 0, 0, false), (false, true)); // non-3P cam
+        assert_eq!(eval_tp_cam_auto_pause_flags(true, false, 100, 100, 1, 0, 0, 0, 0, 0, 0, false), (false, false)); // GH #178: 3P Rifle/RPG aim stays custom!
         assert_eq!(eval_tp_cam_auto_pause_flags(true, false, 200, 100, 1, 0, 0, 0, 0, 1, 0, false), (false, true)); // non-GP director
         assert_eq!(eval_tp_cam_auto_pause_flags(true, false, 100, 100, 2, 0, 0, 0, 0, 1, 0, false), (false, true)); // director blend
         assert_eq!(eval_tp_cam_auto_pause_flags(false, false, 100, 100, 1, 0, 1, 0, 0, 0, 1, true), (false, false)); // toggle OFF
@@ -122118,7 +124468,7 @@ mod tests {
         assert!(!is_scripted_or_interaction_cam(false, 0x100000, 0x100000, 0x200000, 1, 0, 0, 1));
         assert!(is_scripted_or_interaction_cam(false, 0x200000, 0x100000, 0x200000, 1, 0, 0, 1)); // AnimScene!
         assert!(is_scripted_or_interaction_cam(false, 0x100000, 0x100000, 0x200000, 1, 0, 1, 1)); // ScriptDir (ATM/barber)!
-        assert!(is_scripted_or_interaction_cam(false, 0x100000, 0x100000, 0x200000, 1, 0, 0, 0)); // Non-TP follow!
+        assert!(!is_scripted_or_interaction_cam(false, 0x100000, 0x100000, 0x200000, 1, 0, 0, 0)); // GH #178: 3P Rifle/RPG aim (`dom == gp`) stays custom!
 
         // 7. #1411: Ignored by Everyone NPC flags do NOT include PCF 150 (player-side!) or PCF 57
         assert!(!IGNORED_BY_ALL_NPC_FLAGS.contains(&150));
@@ -124699,5 +127049,247 @@ mod tests {
         assert!(is_mission_replay_entry_confirmed(0, true, false));
         assert!(is_mission_replay_entry_confirmed(0, false, true));
         assert!(is_mission_replay_entry_confirmed(0x0, false, true));
+    }
+
+    #[test]
+    fn v431_native_fp_fov_yield_ignores_tp_follow_flag_for_class_a_fp_camera() {
+        // PR #205: Class-A native First-Person cameras have `flag_tp_follow_dom == 0` on foot & in
+        // vehicles; `is_scripted_or_interaction_cam` & `is_fp_scripted_or_interaction_cam` must
+        // NOT yield on `flag_tp_follow_dom == 0` when gameplay director is dominant!
+        let gp = 0x1000_2000u64;
+        assert!(!is_scripted_or_interaction_cam(false, gp, gp, 0, 1, 0, 0, 0));
+        assert!(!is_fp_scripted_or_interaction_cam(false, gp, gp, 0, 1, 0, 0));
+        // Real cutscene, scripted director, or anim-scene dominance MUST still yield!
+        assert!(is_fp_scripted_or_interaction_cam(true, gp, gp, 0, 1, 0, 0));
+        assert!(is_fp_scripted_or_interaction_cam(false, gp, gp, 0, 1, 1, 0));
+        assert!(is_fp_scripted_or_interaction_cam(false, gp, gp, 0, 1, 0, 1));
+        assert!(is_fp_scripted_or_interaction_cam(false, gp + 0x40, gp, 0, 2, 0, 0));
+        assert!(is_fp_scripted_or_interaction_cam(false, gp, gp, gp, 1, 0, 0));
+        // GH #178: 3P aiming rifle/RPG (`flag_tp_follow_dom == 0`, `flag_fp_shooter_aim == 0`,
+        // `gp_fp_scope == 0`) must NOT auto-pause custom 3P camera!
+        assert_eq!(
+            eval_tp_cam_auto_pause_flags(true, false, gp, gp, 1, 0, 0, 0, 0, 0, 0, true),
+            (false, false)
+        );
+        // Sniper/scope (`gp_fp_scope == 1`) & FP aim (`flag_fp_shooter_aim == 1`) still auto-pause!
+        assert_eq!(
+            eval_tp_cam_auto_pause_flags(true, false, gp, gp, 1, 0, 0, 0, 0, 0, 1, true),
+            (false, true)
+        );
+        assert_eq!(
+            eval_tp_cam_auto_pause_flags(true, false, gp, gp, 1, 0, 0, 0, 1, 0, 0, true),
+            (false, true)
+        );
+        // 180-deg look-behind basis flip detector (`dot < 0.0`).
+        assert!(is_tp_cam_precoll_basis_flipped([0.0, 1.0, 0.0], [0.0, -1.0, 0.0]));
+        assert!(!is_tp_cam_precoll_basis_flipped([0.0, 1.0, 0.0], [0.2, 0.98, 0.0]));
+    }
+
+    #[test]
+    fn infinite_stamina_blocks_only_negative_player_deltas() {
+        // PR #202: Block ONLY strictly negative drain (`amount < 0.0`) on the tracked local player
+        // while active; allow recovery (`>= 0.0`), non-player peds, and inactive state!
+        assert!(should_block_ped_stamina_delta(true, true, -0.5));
+        assert!(should_block_ped_stamina_delta(true, true, -0.001));
+        assert!(!should_block_ped_stamina_delta(true, true, 0.0));
+        assert!(!should_block_ped_stamina_delta(true, true, 2.5));
+        assert!(!should_block_ped_stamina_delta(false, true, -5.0));
+        assert!(!should_block_ped_stamina_delta(true, false, -5.0));
+    }
+
+    #[test]
+    fn v432_mission_crash_veh_guard_and_preflight() {
+        // 1. Thread state & MRS internal pointer sanity preflight (`#ticket-0032`).
+        assert!(is_story_thread_state_ready_for_direct_replay(0));
+        assert!(is_story_thread_state_ready_for_direct_replay(3));
+        assert!(!is_story_thread_state_ready_for_direct_replay(4));
+        assert!(!is_story_thread_state_ready_for_direct_replay(255));
+
+        assert!(is_mrs_internal_fields_sane(&[0x0000_7FF6_1000_0000, 0, 0x0000_0200_1234_5678, 0, 0]));
+        assert!(!is_mrs_internal_fields_sane(&[0, 0, 0, 0, 0]));
+        assert!(!is_mrs_internal_fields_sane(&[0x40, 0, 0, 0, 0])); // small non-zero bad ptr
+        assert!(!is_mrs_internal_fields_sane(&[0xDEAD_BEEF_DEAD_BEEF, 0, 0, 0, 0])); // non-canonical
+
+        // 2. Scoped x64 VEH AV guard: catches deliberate null-page dereference cleanly and allows normal call!
+        extern "system" fn ok_callee(ctx: *mut std::ffi::c_void) {
+            unsafe {
+                *(ctx as *mut u32) = 0x5A5A_1234;
+            }
+        }
+        extern "system" fn av_callee(_ctx: *mut std::ffi::c_void) {
+            unsafe {
+                let _ = std::ptr::read_volatile(0x8usize as *const u32);
+            }
+        }
+        let mut out_val: u32 = 0;
+        let ok_res = unsafe { call_with_av_guard(ok_callee, (&mut out_val as *mut u32).cast()) };
+        assert_eq!(ok_res, Ok(()));
+        assert_eq!(out_val, 0x5A5A_1234);
+
+        let av_res = unsafe { call_with_av_guard(av_callee, std::ptr::null_mut()) };
+        assert_eq!(av_res, Err((0xC000_0005, 0x8)));
+    }
+
+    #[test]
+    fn v432_coop_sync_and_vehicle_crash_guards() {
+        // 1. 50x duplicate mission object spawn gate (60-tick async locate window, max 2 attempts).
+        assert!(!should_spawn_guest_mission_object(0x100_0000, 0, 100, 0)); // already live
+        assert!(!should_spawn_guest_mission_object(0, 100, 130, 1)); // within 60-tick window
+        assert!(should_spawn_guest_mission_object(0, 100, 160, 1)); // window elapsed, retry 2 allowed
+        assert!(!should_spawn_guest_mission_object(0, 100, 260, 2)); // max 2 attempts reached
+
+        // 2. Independent driver (`seat <= 0` & not riding with me) must NEVER false-bind to my car!
+        assert!(!should_bind_peer_to_local_vehicle_no_dup(
+            0x200_0000,
+            0xABCD,
+            Some([10.0, 20.0, 5.0]),
+            0,
+            0xABCD,
+            [11.0, 20.0, 5.0],
+            0,
+            99,
+            1,
+        ));
+        // Actual passenger (`seat == 1`) riding in same vehicle model nearby DOES bind!
+        assert!(should_bind_peer_to_local_vehicle_no_dup(
+            0x200_0000,
+            0xABCD,
+            Some([10.0, 20.0, 5.0]),
+            0,
+            0xABCD,
+            [11.0, 20.0, 5.0],
+            1,
+            1,
+            1,
+        ));
+        // Closer non-peer vehicle suppresses forced peer-vehicle boarding on F-press.
+        assert!(should_skip_peer_veh_board_for_closer_veh(6.0, Some(2.0)));
+        assert!(!should_skip_peer_veh_board_for_closer_veh(2.0, Some(5.0)));
+
+        // 3. GH #197 unarmed aiming & 2D uneven-surface footstep catchup.
+        assert!(!is_remote_weapon_aimable_firearm(0, 0xA271_9263));
+        assert!(!is_remote_weapon_aimable_firearm(0xA271_9263, 0xA271_9263));
+        assert!(is_remote_weapon_aimable_firearm(0x1B06_D571, 0xA271_9263));
+        assert!(!should_use_natural_footstep_catchup_2d(4, 0.40, 0.02, 0, false, true, false));
+        assert!(should_use_natural_footstep_catchup_2d(4, 0.90, 0.02, 0, false, true, false));
+
+        // 4. GH #201 flip-reset orthogonal upright basis & safe natural car exit.
+        let (r, f) = compute_safe_upright_basis_xy([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]);
+        assert!((r[0].hypot(r[1]) - 1.0).abs() < 1e-4 && r[2].abs() < 1e-4);
+        assert!((f[0].hypot(f[1]) - 1.0).abs() < 1e-4 && f[2].abs() < 1e-4);
+        assert!((r[0] * f[0] + r[1] * f[1]).abs() < 1e-4);
+        assert!(is_vehicle_safe_for_natural_exit(0.95, 1.0, 0));
+        assert!(!is_vehicle_safe_for_natural_exit(0.20, 1.0, 0)); // upside-down/rolled
+        assert!(!is_vehicle_safe_for_natural_exit(0.95, 8.0, 0)); // moving fast
+        assert!(!is_vehicle_safe_for_natural_exit(0.95, 0.0, -1)); // invalid seat
+    }
+
+    #[test]
+    fn v432_weapon_effects_locker_teleport_buckme_saved_veh_and_clock() {
+        // 1. Weapon Damage Override (`One-Hit Kill`, `Damage Multiplier`, `Tranq Non-Lethal`).
+        assert_eq!(compute_overridden_weapon_damage(35.0, 1000.0, false), 35_000.0);
+        assert_eq!(compute_overridden_weapon_damage(35.0, 1000.0, true), 1.0);
+        assert_eq!(compute_overridden_weapon_damage(0.0, 100.0, false), 10_000.0);
+        assert_eq!(compute_overridden_weapon_damage(35.0, 2.0, false), 70.0);
+
+        // 2. Rapid Fire floor even when `orig[0] == 0.0` + cooldown clamp.
+        let (eff_tbs, scaled) = compute_rapid_fire_effective_tbs([0.0, 0.0, 0.0, 0.0], 5.0);
+        assert!(eff_tbs >= 0.025 && eff_tbs <= 0.08);
+        assert_eq!(scaled[0], eff_tbs);
+        assert_eq!(clamp_rapid_fire_next_time_ms(5_000, 1_000, 40), 1_040);
+        assert_eq!(clamp_rapid_fire_next_time_ms(1_010, 1_000, 40), 1_010);
+
+        // 3. Weapon Locker clear inventory filter excludes live NPC ped inventories & includes storage!
+        let npc_invs = [0x9000_1000u64, 0x9000_2000u64];
+        assert!(should_include_inv_mgr_slot_for_weapon_wipe(0xC000_0002, 0x8000_1000, false, &npc_invs));
+        assert!(!should_include_inv_mgr_slot_for_weapon_wipe(0x0000_0009, 0x8000_2000, false, &npc_invs));
+        assert!(should_include_inv_mgr_slot_for_weapon_wipe(0x0000_0009, 0x8000_2000, true, &npc_invs));
+        assert!(!should_include_inv_mgr_slot_for_weapon_wipe(0x0000_0009, 0x9000_1000, true, &npc_invs));
+
+        // 4. Vehicle Teleport settle deadline & flush landing clearance (`GH #207`).
+        assert_eq!(compute_teleport_settle_deadline_ms_ex(true, true), 6_500);
+        assert_eq!(compute_teleport_settle_deadline_ms_ex(true, false), 4_000);
+        assert_eq!(compute_teleport_settle_deadline_ms_ex(false, true), 1_500);
+        assert!((teleport_veh_landing_clearance_m() - 0.65).abs() < 1e-4);
+
+        // 5. BuckMe Savings tier-safe caps, multi-tier deposit planner, & lossless rebalancer!
+        assert_eq!(target_cap_for_cash_leaf_tier_safe(0x937A_1270, CASH_CAP_UNLOCKED_I64, 0), 5_000);
+        assert_eq!(target_cap_for_cash_leaf_tier_safe(0x788D_0627, CASH_CAP_UNLOCKED_I64, 0), 95_000);
+        assert_eq!(target_cap_for_cash_leaf_tier_safe(0x937A_1270, CASH_CAP_UNLOCKED_I64, 250_000), 250_000);
+        assert_eq!(target_cap_for_cash_leaf_tier_safe(0xF824_8DC6, CASH_CAP_UNLOCKED_I64, 0), CASH_CAP_UNLOCKED_I64);
+        assert_eq!(
+            compute_exact_master_cash_override_budget_tier_safe(&[0x937A_1270, 0xF824_8DC6], 1_000_000, 0, 0),
+            Some(1_005_000)
+        );
+        let deps = plan_savings_tier_deposits(12_000, &[(0x937A_1270, 3_000, 5_000), (0x788D_0627, 0, 95_000)]);
+        assert_eq!(deps, vec![(0, 2_000), (1, 10_000)]);
+        let (rebal, leftover) = plan_savings_tier_rebalance(&[(0x937A_1270, 120_000), (0x788D_0627, 10_000)]);
+        assert_eq!(rebal, vec![(0, 5_000), (1, 95_000)]);
+        assert_eq!(leftover, 30_000); // 120k+10k = 130k -> 5k + 95k + 30k pocket = $0 lost!
+
+        // 6. Saved Vehicles pure Black `[0, 0, 0]` & factory preset/combo guard (`GH #51`).
+        let mut black_car = trainer::SavedCustomVehicle::default();
+        black_car.primary_rgb = [0, 0, 0];
+        black_car.has_custom_primary_rgb = true;
+        assert_eq!(resolve_saved_veh_paint_overrides(&black_car), (true, false));
+        assert!(!should_apply_saved_veh_factory_preset_and_combo(&black_car));
+        let stock_car = trainer::SavedCustomVehicle::default();
+        assert!(should_apply_saved_veh_factory_preset_and_combo(&stock_car));
+
+        // 7. 1:1 Real-Time Clock Drift Watchdog (`GH #145`).
+        assert_eq!(should_reenforce_clock_ms_per_min(60_000, 5_000, false, false), Some(60_000));
+        assert_eq!(should_reenforce_clock_ms_per_min(60_000, 60_000, false, false), None);
+        assert_eq!(should_reenforce_clock_ms_per_min(60_000, 5_000, true, false), None);
+        assert_eq!(should_reenforce_clock_ms_per_min(60_000, 5_000, false, true), None);
+        assert_eq!(should_reenforce_clock_ms_per_min(0, 5_000, false, false), None);
+    }
+
+    #[test]
+    fn v432_weapon_holder_vs_sub_deref_depth_for_damage_modes() {
+        // Reproduces exact live `CWeapon -> item_info (+0x28) -> holder (+0x28) -> sub (+0x10)` layout
+        // proven in 4K RAM (`#1938`): `+0x110/+0x118` DamageModes live on `holder`, while `sub` holds
+        // floats `(1.0, 301.0)` at `+0x110` and `0` at `+0x118`!
+        let mut dmg_info = [0u8; 0x30];
+        dmg_info[0x18..0x1C].copy_from_slice(&18.0f32.to_le_bytes());
+
+        let mut ammo_mode0 = [0u8; 0x30];
+        ammo_mode0[0x10..0x18].copy_from_slice(&(dmg_info.as_ptr() as u64).to_le_bytes());
+
+        let mode_arr: [u64; 1] = [ammo_mode0.as_ptr() as u64];
+
+        // `sub` has floats `(1.0f32, 301.0f32)` at `+0x110` and `0u16` at `+0x118`.
+        let mut sub_info = [0u8; 0x180];
+        sub_info[0x110..0x114].copy_from_slice(&1.0f32.to_le_bytes());
+        sub_info[0x114..0x118].copy_from_slice(&301.0f32.to_le_bytes());
+        sub_info[0x118..0x11A].copy_from_slice(&0u16.to_le_bytes());
+
+        // `holder` points to `sub` at `+0x10`, `mode_arr` at `+0x110`, `count = 1u16` at `+0x118`.
+        let mut holder = [0u8; 0x130];
+        holder[0x10..0x18].copy_from_slice(&(sub_info.as_ptr() as u64).to_le_bytes());
+        holder[0x110..0x118].copy_from_slice(&(mode_arr.as_ptr() as u64).to_le_bytes());
+        holder[0x118..0x11A].copy_from_slice(&1u16.to_le_bytes());
+
+        let mut item_info = [0u8; 0x40];
+        item_info[0x28..0x30].copy_from_slice(&(holder.as_ptr() as u64).to_le_bytes());
+
+        let mut cur_wep = [0u8; 0x40];
+        cur_wep[0x18..0x20].copy_from_slice(&(ammo_mode0.as_ptr() as u64).to_le_bytes());
+        cur_wep[0x28..0x30].copy_from_slice(&(item_info.as_ptr() as u64).to_le_bytes());
+
+        let resolved =
+            resolve_weapon_holder_from_cur_wep(cur_wep.as_ptr() as u64, 0x28, 0x28).expect("holder");
+        assert_eq!(resolved, holder.as_ptr() as usize);
+        assert_ne!(resolved, sub_info.as_ptr() as usize);
+
+        // `sub` alone yields empty addrs, whereas `holder` yields exact `CWeaponDamageInfo::Damage (+0x18)`!
+        assert!(collect_weapon_damage_info_addrs_ex(sub_info.as_ptr() as usize, 0).is_empty());
+        let expected_dmg_addr = (dmg_info.as_ptr() as usize) + 0x18;
+        let addrs = collect_weapon_damage_info_addrs_ex(resolved, cur_wep.as_ptr() as u64);
+        assert_eq!(addrs, vec![expected_dmg_addr]);
+        assert_eq!(trainer::safe_read::<f32>(expected_dmg_addr), Some(18.0));
+
+        // Verify One-Hit Kill (1000x -> 18_000.0) & Tranquilizer Non-Lethal (1.0) math on live `18.0`.
+        assert_eq!(compute_overridden_weapon_damage(18.0, 1000.0, false), 18_000.0);
+        assert_eq!(compute_overridden_weapon_damage(18.0, 1.0, true), 1.0);
     }
 }

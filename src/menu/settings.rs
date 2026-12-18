@@ -122,6 +122,19 @@ impl MenyooState {
                 ));
                 #[cfg(not(feature = "coop-standalone"))]
                 {
+                    let wp_pad_lbl = match self.cfg.waypoint_pad_combo.min(3) {
+                        1 => "RB + D-Pad Up",
+                        2 => "LB + D-Pad Down",
+                        3 => "RB + D-Pad Down",
+                        _ => "Off",
+                    };
+                    items.push(MenuItem::slider(
+                        "Waypoint Controller Combo",
+                        wp_pad_lbl.into(),
+                        Action::CycleWaypointPadCombo,
+                        "Controller shortcut for Teleport to Waypoint while closed (default Off).",
+                        true,
+                    ));
                     let det_key_val = if self.pending_rebind == Some(9) {
                         "<Press Key...>".to_owned()
                     } else {
@@ -134,6 +147,19 @@ impl MenyooState {
                         "Global key for Classic Spooner / Free Cam (default F9; Bksp or None disables).",
                         true,
                     ));
+                    items.push(
+                        MenuItem::option(
+                            "Disable Free Cam / Spooner Hotkey",
+                            Action::DisableDetachedCamHotkey,
+                            "1-click unbind & save so F9 passes straight to the game or other tools.",
+                            true,
+                        )
+                        .with_tag(if self.cfg.detached_cam_hotkey_vk == 0 {
+                            "Disabled".to_owned()
+                        } else {
+                            vk_name(self.cfg.detached_cam_hotkey_vk)
+                        }),
+                    );
                     let det_pad_lbl = match self.cfg.detached_cam_pad_combo.min(3) {
                         0 => "Off",
                         2 => "RB + D-Pad Right",
@@ -198,6 +224,13 @@ impl MenyooState {
                     self.cfg.controller_passthrough_while_open,
                     Action::ToggleControllerPassthrough,
                     "ON lets you walk/drive with controller while menu is open!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Disable All Controller Shortcuts",
+                    self.cfg.disable_pad_shortcuts,
+                    Action::ToggleDisablePadShortcuts,
+                    "Mutes closed-menu pad combos while keeping menu navigation & open combo.",
                     true,
                 ));
                 items.push(MenuItem::toggle("Mouse Support", self.cfg.mouse_support, Action::ToggleMouseSupport, "Hover, Left-Click select/slide, Right-Click back & Wheel scroll!", true));
@@ -629,6 +662,13 @@ impl MenyooState {
 
             SubmenuId::SettingsSound => {
                 items.push(MenuItem::toggle("Menu Sounds", self.cfg.sound_enabled, Action::ToggleSoundEnabled, "Enable authentic Sandbox frontend audio cues", true));
+                items.push(MenuItem::toggle(
+                    "Classic Cues",
+                    self.cfg.classic_cues,
+                    Action::ToggleClassicCues,
+                    "Short synthesized clicks and chimes. Custom WAVs still take priority.",
+                    true,
+                ));
                 items.push(MenuItem::slider("Sound Volume", format!("{}%", self.cfg.sound_volume), Action::AdjustSoundVolume, "Master menu audio volume (0% - 100%)", true));
                 items.push(MenuItem::option("Reload Custom WAVs", Action::ReloadCustomSounds, "Scan menyooStuff/Sounds/*.wav for custom Classic Sandbox rips", true));
                 items.push(MenuItem::sep("---Test Frontend Cues---"));
@@ -668,6 +708,19 @@ impl MenyooState {
                 items.push(MenuItem::slider("Turbo Boost (4x)", row_lbl(6, self.cfg.freecam_turbo_vk), Action::RebindFreeCam(6), "Hold during FreeCam for 4x speed (Gamepad A always works too)", true));
                 items.push(MenuItem::slider("Slow Precision Key (0.22x)", row_lbl(8, self.cfg.freecam_slow_vk), Action::RebindFreeCam(8), "Hold during Cinematic Free Cam for slow 0.22x dolly movement (default Ctrl).", true));
                 items.push(MenuItem::slider("Free Cam Hotkey", row_lbl(9, self.cfg.detached_cam_hotkey_vk), Action::RebindFreeCam(9), "Global toggle hotkey for Cinematic Free Cam (default F9; Backspace = None).", true));
+                items.push(
+                    MenuItem::option(
+                        "Disable Free Cam / Spooner Hotkey",
+                        Action::DisableDetachedCamHotkey,
+                        "1-click unbind & save so F9 passes straight to the game or other tools.",
+                        true,
+                    )
+                    .with_tag(if self.cfg.detached_cam_hotkey_vk == 0 {
+                        "Disabled".to_owned()
+                    } else {
+                        vk_name(self.cfg.detached_cam_hotkey_vk)
+                    }),
+                );
                 items.push(MenuItem::slider("No-Clip Quick Toggle", row_lbl(7, self.cfg.freecam_toggle_vk), Action::RebindFreeCam(7), "Optional 1-key No-Clip FreeCam toggle while menu is closed (Backspace=None)", true));
                 items.push(MenuItem::sep("---Instant Keyboard Presets---"));
                 items.push(MenuItem::option("Preset: WASD (QWERTY)", Action::ApplyFreeCamPreset(0), "W/S/A/D + Space/Ctrl + Shift", true));

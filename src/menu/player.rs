@@ -574,6 +574,12 @@ impl MenyooState {
                     "Heals broken BuckMe Limit $0K / Max Balance Reached & clamps caps to <= $25M/slot!",
                     true,
                 ));
+                items.push(MenuItem::option(
+                    "Repair BuckMe Accounts",
+                    Action::RepairBuckMeAccounts,
+                    "Merges duplicate bank containers & rebalances Savings tiers ($0 cash lost)!",
+                    true,
+                ));
                 let acct_names = [
                     "Pocket Cash",
                     "Checking (BuckMe)",

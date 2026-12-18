@@ -497,8 +497,10 @@ fn sync_coop_v340_config(cfg: &MenyooConfig) {
 
 /// Syncs persisted `v3.4.3`+ controls, vehicle auto-claim, auto weather, Karma pin & Co-Op NPC cap atomics.
 fn sync_v343_config_atomics(cfg: &MenyooConfig) {
+    crate::config::set_block_all_game_input_while_open(cfg.block_all_game_input_while_open);
     crate::config::set_controller_support_enabled(cfg.controller_support);
     crate::config::set_controller_passthrough_while_open(cfg.controller_passthrough_while_open);
+    crate::config::set_disable_pad_shortcuts(cfg.disable_pad_shortcuts);
     crate::config::set_auto_claim_spawned_vehicle(cfg.auto_claim_spawned_vehicle);
     crate::config::set_coop_npc_sync_cap(cfg.coop_npc_sync_cap);
     crate::config::set_coop_veh_sync_cap(cfg.coop_veh_sync_cap);
@@ -678,6 +680,8 @@ pub struct LiveBridge {
     pub detached_cam_hotkey_vk: AtomicU8,
     /// `v4.2.9`: Configurable controller combo preset for Cinematic Free Cam (`0=Off, 1=RB+Left, 2=RB+Right, 3=LB+Right`).
     pub detached_cam_pad_combo: AtomicU8,
+    /// `v4.3.2` (`GH #203`): Configurable controller combo preset for Teleport to Waypoint (`0=Off, 1=RB+Up, 2=LB+Down, 3=RB+Down`).
+    pub waypoint_pad_combo: AtomicU8,
     /// True while `<Press Key...>` FreeCam rebind capture is active (swallows all keys from game!).
     pub awaiting_rebind: AtomicBool,
     /// True while an in-menu keyboard text prompt (Search / Hash / Coords / Name) is open.
@@ -754,6 +758,7 @@ impl LiveBridge {
             detached_cam_qe_ud: AtomicBool::new(true),
             detached_cam_hotkey_vk: AtomicU8::new(0x78),
             detached_cam_pad_combo: AtomicU8::new(0),
+            waypoint_pad_combo: AtomicU8::new(0),
             awaiting_rebind: AtomicBool::new(false),
             text_prompt_active: AtomicBool::new(false),
             proxy_log_enabled: AtomicBool::new(true),
@@ -1826,6 +1831,7 @@ pub enum Action {
     GiveTacticalLoadout,
     GiveAllWeapons,
     RemoveAllWeapons,
+    RemoveAllWeaponsInclLocker,
     RefillAllAmmo,
     ScanLiveWeapons,
     CycleWeaponCategory,
@@ -2352,7 +2358,12 @@ pub enum Action {
     TogglePadOpenCombo,
     CyclePadOpenComboPreset,
     RebindPadOpenCombo,
+    DisableDetachedCamHotkey,
+    CycleWaypointPadCombo,
+    ToggleDisablePadShortcuts,
+    ForceThirdPersonResetView,
     ToggleSoundEnabled,
+    ToggleClassicCues,
     AdjustSoundVolume,
     TestSound(MenuSound),
     ReloadCustomSounds,
@@ -2579,6 +2590,7 @@ pub enum Action {
     // v3.1.9 RE Mega-Fixes: Anti-Overflow Cash Repair, Weapons Everywhere, Hurt Protected NPCs,
     // Tiredness / Eye-Bag Reset & Native Built-In First-Person Camera
     RepairOverflowedCashCaps,
+    RepairBuckMeAccounts,
     ToggleWeaponsAnywhere,
     ToggleHurtProtectedNpcs,
     ClearTirednessEyeBags(bool),
@@ -4488,7 +4500,7 @@ impl MenyooState {
         let menu_favourites = load_menu_favourites(&stuff_dir);
         sound::set_enabled(cfg.sound_enabled);
         sound::set_volume(cfg.sound_volume);
-        sound::load_custom_bank(&stuff_dir.join("Sounds"));
+        sound::load_bank(&stuff_dir.join("Sounds"), cfg.classic_cues);
 
         // Seed lighting sliders from launch env vars so Menyoo starts matching Run12!
         let ambient_level = std::env::var("MENYOO_DX12_AMBIENT")
@@ -5162,12 +5174,14 @@ impl MenyooState {
         }
         state.sync_hook_loops();
         hook::set_god_keep_dirt_blood(state.cfg.god_keep_dirt_blood);
-        hook::set_telekinesis_unarmed_lt(state.cfg.telekinesis_unarmed_lt);
+        hook::set_telekinesis_unarmed_lt(
+            state.cfg.telekinesis_unarmed_lt && !state.cfg.disable_pad_shortcuts,
+        );
         hook::set_npc_health_mult(state.npc_health_mult);
         hook::set_keep_weapons_on_swap(state.cfg.keep_weapons_on_model_change);
         hook::set_npc_animal_attack_hotkey(state.cfg.npc_animal_attack_hotkey);
         hook::set_animal_jump(state.cfg.animal_jump);
-        hook::set_r3_random_voice(state.cfg.r3_random_voice);
+        hook::set_r3_random_voice(state.cfg.r3_random_voice && !state.cfg.disable_pad_shortcuts);
         hook::set_freecam_mouse_look(state.cfg.freecam_mouse_look, state.cfg.freecam_mouse_sens);
         hook::set_fp_scenario_profiles(
             &state.cfg.native_fp_profiles,
@@ -5269,6 +5283,9 @@ impl MenyooState {
         BRIDGE
             .detached_cam_pad_combo
             .store(self.cfg.detached_cam_pad_combo.min(3), Ordering::Relaxed);
+        BRIDGE
+            .waypoint_pad_combo
+            .store(self.cfg.waypoint_pad_combo.min(3), Ordering::Relaxed);
         let mut any_custom = false;
         for (i, &vk) in self.cfg.custom_binds.iter().enumerate() {
             BRIDGE.custom_bind_vks[i].store(u32::from(vk), Ordering::Relaxed);
@@ -5534,7 +5551,7 @@ impl MenyooState {
         self.teleport_bookmarks = trainer::load_teleport_bookmarks(&self.stuff_dir);
         sound::set_enabled(self.cfg.sound_enabled);
         sound::set_volume(self.cfg.sound_volume);
-        sound::load_custom_bank(&self.stuff_dir.join("Sounds"));
+        sound::load_bank(&self.stuff_dir.join("Sounds"), self.cfg.classic_cues);
         self.sync_bridge();
         self.sync_hook_loops();
         let n = self.rvas.populated_count();
@@ -5702,10 +5719,11 @@ impl MenyooState {
         if self.veh_siren {
             mask_ex2 |= hook::LOOP_EX2_VEH_SIREN;
         }
-        if self.manual_trans_pad_toggle {
+        let pad_shortcuts_allowed = !self.cfg.disable_pad_shortcuts;
+        if self.manual_trans_pad_toggle && pad_shortcuts_allowed {
             mask_ex2 |= hook::LOOP_EX2_MANUAL_TRANS_PAD_TOGGLE;
         }
-        if self.fp_pad_toggle {
+        if self.fp_pad_toggle && pad_shortcuts_allowed {
             mask_ex2 |= hook::LOOP_EX2_FP_PAD_TOGGLE;
         }
         if self.lock_custom_grooming {
@@ -5736,7 +5754,9 @@ impl MenyooState {
             mask_ex2 |= hook::LOOP_EX2_HIDE_HUD;
         }
         hook::set_loop_mask_ex2(mask_ex2);
-        hook::set_manual_trans_pad_toggle(self.manual_trans_pad_toggle);
+        hook::set_manual_trans_pad_toggle(self.manual_trans_pad_toggle && pad_shortcuts_allowed);
+        hook::set_r3_random_voice(self.cfg.r3_random_voice && pad_shortcuts_allowed);
+        hook::set_telekinesis_unarmed_lt(self.cfg.telekinesis_unarmed_lt && pad_shortcuts_allowed);
         hook::set_native_fp_fov(self.native_fp_fov_deg);
         hook::set_strip_npc_gender_filter(self.cfg.strip_npc_gender_filter.min(2));
         self.sync_wardrobe_preview_cam();
@@ -7198,17 +7218,24 @@ impl MenyooState {
             }
             TextPromptKind::SaveCustomVehicle => {
                 let cur_veh = self.world.current_veh_ptr;
+                if cur_veh <= 0x10000 && hook::is_installed() {
+                    sound::play(MenuSound::Error);
+                    self.push_toast(
+                        "Apex Customs",
+                        "No Vehicle",
+                        "Enter a Vehicle",
+                        Duration::from_secs(3),
+                        false,
+                    );
+                    return;
+                }
                 let live_hash = if cur_veh > 0x10000
                     && let Some(mi) = trainer::safe_read::<u64>((cur_veh + 0x20) as usize)
                     && mi > 0x10000
                 {
                     trainer::safe_read::<u64>((mi + 0x60) as usize).unwrap_or(0)
                 } else {
-                    self.live_vehicles
-                        .first()
-                        .map(|v| v.hash64)
-                        .or_else(|| self.rvas.builtin_vehicles.first().map(|v| v.hash64))
-                        .unwrap_or(0)
+                    0
                 };
                 let neon_mask = u8::from(self.veh_neon_channels[0])
                     | (u8::from(self.veh_neon_channels[1]) << 1)
@@ -7236,7 +7263,11 @@ impl MenyooState {
                     bulletproof_tires: self.veh_bulletproof_tires,
                     drift_mode: self.veh_drift_mode,
                     power_mult: self.veh_power_mult,
-                    plate_text: self.veh_plate_text.clone(),
+                    plate_text: if self.veh_plate_text == "MENYOO" {
+                        String::new()
+                    } else {
+                        self.veh_plate_text.clone()
+                    },
                     window_tint: if self.veh_tint_id > 0 {
                         self.veh_tint_id
                     } else {
@@ -8767,7 +8798,10 @@ impl MenyooState {
         hook::set_keep_weapons_on_swap(self.cfg.keep_weapons_on_model_change);
         hook::set_npc_animal_attack_hotkey(self.cfg.npc_animal_attack_hotkey);
         hook::set_animal_jump(self.cfg.animal_jump);
-        hook::set_r3_random_voice(self.cfg.r3_random_voice);
+        hook::set_r3_random_voice(self.cfg.r3_random_voice && !self.cfg.disable_pad_shortcuts);
+        hook::set_telekinesis_unarmed_lt(
+            self.cfg.telekinesis_unarmed_lt && !self.cfg.disable_pad_shortcuts,
+        );
         hook::set_freecam_mouse_look(self.cfg.freecam_mouse_look, self.cfg.freecam_mouse_sens);
         if self.disable_all_npcs || (self.ped_density - 1.0).abs() > 0.01 {
             let _ = hook::enqueue(MainThreadCmd::SetPedDensity(self.ped_density));
@@ -11518,18 +11552,20 @@ impl MenyooState {
         }
         self.set_freecam_vk(slot, norm_vk);
         self.sync_bridge();
-        if self.cfg.sync_with_config {
-            let _ = self.cfg.save(&self.stuff_dir);
-        }
+        let _ = self.cfg.save(&self.stuff_dir);
         sound::play(MenuSound::Select);
         let label = Self::freecam_slot_name(slot);
         let key_str = vk_name(norm_vk);
         self.push_toast(
             "FreeCam Keybinds",
             label,
-            &format!("Bound to {key_str} (saved)."),
+            &if norm_vk == 0 {
+                "Disabled / unbound (saved).".to_owned()
+            } else {
+                format!("Bound to {key_str} (saved).")
+            },
             Duration::from_secs(3),
-            true,
+            norm_vk != 0,
         );
         self.dirty = true;
     }
@@ -12061,6 +12097,19 @@ impl MenyooState {
         self.dirty = true;
     }
 
+    /// Closed-menu controller combo for Teleport to Waypoint (`GH #203`).
+    #[cfg(not(feature = "coop-standalone"))]
+    pub fn trigger_waypoint_pad_combo(&mut self) {
+        if self.cfg.disable_pad_shortcuts || self.cfg.waypoint_pad_combo == 0 {
+            return;
+        }
+        if crate::is_proxy_mode() && !hook::is_installed() {
+            return;
+        }
+        self.execute(Action::TeleportWaypoint, 0);
+        self.dirty = true;
+    }
+
     fn colour_ref(&self, target: ColourTarget) -> Rgba {
         match target {
             ColourTarget::TitleBox => self.cfg.titlebox,
@@ -12250,7 +12299,9 @@ impl MenyooState {
             | Action::ToggleBlockAllGameInput
             | Action::ToggleControllerSupport
             | Action::ToggleControllerPassthrough
+            | Action::ToggleDisablePadShortcuts
             | Action::ToggleMouseSupport
+            | Action::ToggleClassicCues
             | Action::ToggleSoundEnabled
             | Action::AdjustSoundVolume
             | Action::TestSound(_)
@@ -13554,6 +13605,19 @@ impl MenyooState {
                         "Armory",
                         "Arsenal Cleared",
                         "Wiped equipped, purchased & personal trunk weapons safely (phone & fists kept)!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                } else {
+                    self.push_toast("Weapon Options", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
+                }
+            }
+            Action::RemoveAllWeaponsInclLocker => {
+                if hook::enqueue(MainThreadCmd::RemoveAllWeaponsInclLocker) {
+                    self.push_toast(
+                        "Armory",
+                        "Locker & Arsenal Cleared",
+                        "Wiped carried, purchased, trunk & weapon locker storage safely (phone & fists kept)!",
                         Duration::from_secs(3),
                         true,
                     );
@@ -20406,7 +20470,9 @@ impl MenyooState {
             }
             Action::ToggleR3RandomVoice => {
                 self.cfg.r3_random_voice = !self.cfg.r3_random_voice;
-                hook::set_r3_random_voice(self.cfg.r3_random_voice);
+                hook::set_r3_random_voice(
+                    self.cfg.r3_random_voice && !self.cfg.disable_pad_shortcuts,
+                );
                 let _ = self.cfg.save(&self.stuff_dir);
                 self.push_toast(
                     "Voice Hotkey",
@@ -20974,7 +21040,11 @@ impl MenyooState {
             Action::ToggleCentreTitle => self.cfg.centre_title = !self.cfg.centre_title,
             Action::ToggleCentreOptions => self.cfg.centre_options = !self.cfg.centre_options,
             Action::ToggleCentreBreaks => self.cfg.centre_breaks = !self.cfg.centre_breaks,
-            Action::ToggleMouseSupport => self.cfg.mouse_support = !self.cfg.mouse_support,
+            Action::ToggleMouseSupport => {
+                self.cfg.mouse_support = !self.cfg.mouse_support;
+                self.last_mouse_pos = None;
+                let _ = self.cfg.save(&self.stuff_dir);
+            }
             Action::ToggleCategoryBanners => {
                 self.cfg.category_banners = !self.cfg.category_banners;
                 self.clamp_selection(true);
@@ -21166,10 +21236,96 @@ impl MenyooState {
                     let new_vk = FREECAM_CYCLE_KEYS[next];
                     self.set_freecam_vk(slot, new_vk);
                     self.sync_bridge();
-                    if self.cfg.sync_with_config {
-                        let _ = self.cfg.save(&self.stuff_dir);
-                    }
+                    let _ = self.cfg.save(&self.stuff_dir);
                 }
+            }
+            Action::DisableDetachedCamHotkey => {
+                self.cfg.detached_cam_hotkey_vk = 0;
+                self.pending_rebind = None;
+                self.sync_bridge();
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "Free Cam / Spooner Hotkey",
+                    "Disabled",
+                    "Disabled F9 Free Cam / Spooner hotkey (saved; F9 now passes straight to the game).",
+                    Duration::from_secs(3),
+                    false,
+                );
+            }
+            Action::CycleWaypointPadCombo => {
+                let d = if dir == 0 { 1 } else { dir };
+                self.cfg.waypoint_pad_combo =
+                    ((self.cfg.waypoint_pad_combo as i32 + d).rem_euclid(4)) as u8;
+                self.sync_bridge();
+                let _ = self.cfg.save(&self.stuff_dir);
+                let (sub, body) = match self.cfg.waypoint_pad_combo {
+                    1 => ("RB + D-Pad Up", "Press RB + D-Pad Up (R1 + Up) while closed to teleport to waypoint."),
+                    2 => ("LB + D-Pad Down", "Press LB + D-Pad Down (L1 + Down) while closed to teleport to waypoint."),
+                    3 => ("RB + D-Pad Down", "Press RB + D-Pad Down (R1 + Down) while closed to teleport to waypoint."),
+                    _ => ("Controller Combo OFF", "Waypoint controller shortcut disabled (keyboard hotkey untouched)."),
+                };
+                self.push_toast(
+                    "Waypoint Controller Combo",
+                    sub,
+                    body,
+                    Duration::from_secs(3),
+                    self.cfg.waypoint_pad_combo != 0,
+                );
+            }
+            Action::ToggleDisablePadShortcuts => {
+                self.cfg.disable_pad_shortcuts = !self.cfg.disable_pad_shortcuts;
+                crate::config::set_disable_pad_shortcuts(self.cfg.disable_pad_shortcuts);
+                self.sync_hook_loops();
+                self.sync_bridge();
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "Controller Shortcuts",
+                    if self.cfg.disable_pad_shortcuts {
+                        "All Shortcuts OFF"
+                    } else {
+                        "Shortcuts Enabled"
+                    },
+                    if self.cfg.disable_pad_shortcuts {
+                        "Disabled closed-menu controller combos (menu navigation & open combo still work)."
+                    } else {
+                        "Re-enabled configured closed-menu controller shortcuts."
+                    },
+                    Duration::from_secs(4),
+                    !self.cfg.disable_pad_shortcuts,
+                );
+            }
+            Action::ForceThirdPersonResetView => {
+                self.native_first_person = false;
+                self.first_person_mode = false;
+                self.first_person_in_vehicle_only = false;
+                self.cfg.first_person_in_vehicle_only = false;
+                self.clear_freecam_and_spooner_for_fp();
+                self.cam_fov_deg = 0.0;
+                self.native_fp_fov_deg = 0.0;
+                self.cfg.native_fp_fov_deg = 0.0;
+                self.cfg.third_person_fov = 0.0;
+                crate::config::set_third_person_fov(0.0);
+                self.cfg.tp_cam_enabled = false;
+                self.cfg.tp_cam_offset_x = 0.0;
+                self.cfg.tp_cam_offset_y = 0.0;
+                self.cfg.tp_cam_offset_z = 0.0;
+                self.cam_roll_deg = 0.0;
+                hook::set_native_fp_fov(0.0);
+                hook::set_cam_roll_deg(0.0);
+                hook::set_loop_mask_ex(hook::active_loop_mask_ex() & !hook::LOOP_EX_CAM_FOV_LOCK);
+                let _ = hook::enqueue(MainThreadCmd::SetNativeFirstPerson(false));
+                let _ = hook::enqueue(MainThreadCmd::SetCameraFov(0.0));
+                let _ = hook::enqueue(MainThreadCmd::SetCamRollDeg(0.0));
+                self.sync_hook_loops();
+                self.sync_bridge();
+                let _ = self.cfg.save(&self.stuff_dir);
+                self.push_toast(
+                    "Camera View Reset",
+                    "Third-Person Restored",
+                    "Disabled First-Person & Free Cam and forced standard 3rd-person view!",
+                    Duration::from_secs(4),
+                    true,
+                );
             }
             Action::ApplyFreeCamPreset(preset) => {
                 let (name, binds): (&str, [u8; 7]) = match preset {
@@ -21444,9 +21600,7 @@ impl MenyooState {
                 self.cfg.detached_cam_pad_combo =
                     ((self.cfg.detached_cam_pad_combo as i32 + d).rem_euclid(4)) as u8;
                 self.sync_bridge();
-                if self.cfg.sync_with_config {
-                    let _ = self.cfg.save(&self.stuff_dir);
-                }
+                let _ = self.cfg.save(&self.stuff_dir);
                 let (sub, body) = match self.cfg.detached_cam_pad_combo {
                     0 => ("Controller Combo OFF", "Free Cam controller shortcut disabled (keyboard hotkey still active)."),
                     2 => ("RB + D-Pad Right", "Press RB + D-Pad Right (R1 + Right) while closed to toggle Free Cam."),
@@ -21965,6 +22119,13 @@ impl MenyooState {
                     self.freeze_world_photo,
                 );
             }
+            Action::ToggleClassicCues => {
+                self.cfg.classic_cues = !self.cfg.classic_cues;
+                sound::load_bank(&self.stuff_dir.join("Sounds"), self.cfg.classic_cues);
+                if self.cfg.sync_with_config {
+                    let _ = self.cfg.save(&self.stuff_dir);
+                }
+            }
             Action::ToggleSoundEnabled => {
                 self.cfg.sound_enabled = !self.cfg.sound_enabled;
                 sound::set_enabled(self.cfg.sound_enabled);
@@ -21977,7 +22138,7 @@ impl MenyooState {
                 sound::play(cue);
             }
             Action::ReloadCustomSounds => {
-                sound::load_custom_bank(&self.stuff_dir.join("Sounds"));
+                sound::load_bank(&self.stuff_dir.join("Sounds"), self.cfg.classic_cues);
                 self.push_toast(
                     "Menyoo Audio",
                     "Sound Bank",
@@ -22125,11 +22286,26 @@ impl MenyooState {
                 self.veh_infinite_nitro = self.cfg.veh_infinite_nitro;
                 let _ = hook::enqueue(MainThreadCmd::SetRadarZoomScale(self.radar_zoom_scale));
                 let _ = hook::enqueue(MainThreadCmd::SetSnowCoverage(self.snow_coverage));
+                self.disable_all_npcs = false;
+                self.disable_all_traffic = false;
+                self.ped_density = 1.0;
+                self.veh_density = 1.0;
+                self.decrease_peds = false;
+                self.decrease_vehs = false;
+                hook::set_initial_population(1.0, 1.0);
+                let pop_base = BRIDGE.title_image_base.load(Ordering::Relaxed);
+                if !hook::enqueue(MainThreadCmd::SetPedDensity(1.0)) && pop_base != 0 {
+                    let _ = trainer::direct_set_ped_density(pop_base, &self.rvas, 1.0);
+                }
+                if !hook::enqueue(MainThreadCmd::SetVehDensity(1.0)) && pop_base != 0 {
+                    let _ = trainer::direct_set_veh_density(pop_base, &self.rvas, 1.0);
+                }
                 self.sync_protag_body_profiles_to_hook();
                 sync_coop_v340_config(&self.cfg);
                 sync_v343_config_atomics(&self.cfg);
                 sound::set_enabled(self.cfg.sound_enabled);
                 sound::set_volume(self.cfg.sound_volume);
+                sound::load_bank(&self.stuff_dir.join("Sounds"), self.cfg.classic_cues);
                 crate::gpu::sync_overlay_present_opts(
                     self.cfg.crisp_4k_mode,
                     self.cfg.aspect_safe_ui,
@@ -22168,7 +22344,9 @@ impl MenyooState {
             }
             Action::ToggleTelekinesisUnarmedLt => {
                 self.cfg.telekinesis_unarmed_lt = !self.cfg.telekinesis_unarmed_lt;
-                hook::set_telekinesis_unarmed_lt(self.cfg.telekinesis_unarmed_lt);
+                hook::set_telekinesis_unarmed_lt(
+                    self.cfg.telekinesis_unarmed_lt && !self.cfg.disable_pad_shortcuts,
+                );
                 let _ = self.cfg.save(&self.stuff_dir);
                 self.push_toast(
                     "Telekinesis",
@@ -22443,6 +22621,16 @@ impl MenyooState {
                     "Cash & Bank",
                     "Repaired Cash Caps",
                     "Healed BuckMe accounts & clamped all cash leaf caps safely to <= $25M/slot!",
+                    Duration::from_secs(4),
+                    true,
+                );
+            }
+            Action::RepairBuckMeAccounts => {
+                let _ = hook::enqueue(MainThreadCmd::RepairBuckMeAccounts);
+                self.push_toast(
+                    "Cash & Bank",
+                    "BuckMe Accounts Repaired",
+                    "Merged duplicate containers, rebalanced Savings tiers losslessly, and refreshed Phone Banking!",
                     Duration::from_secs(4),
                     true,
                 );
@@ -24974,14 +25162,23 @@ impl MenyooState {
         self.snow_coverage = 0.0;
         self.cfg.snow_coverage = 0.0;
         self.lod_scale = 1.0;
+        let had_density_cfg_override = self.cfg.disable_all_npcs
+            || self.cfg.disable_all_traffic
+            || (self.cfg.ped_density - 1.0).abs() > 0.01
+            || (self.cfg.veh_density - 1.0).abs() > 0.01;
         self.ped_density = 1.0;
         self.veh_density = 1.0;
+        self.cfg.ped_density = 1.0;
+        self.cfg.veh_density = 1.0;
         self.npc_health_mult = 1.0;
         hook::set_npc_health_mult(1.0);
         self.decrease_peds = false;
         self.decrease_vehs = false;
         self.disable_all_npcs = false;
         self.disable_all_traffic = false;
+        self.cfg.disable_all_npcs = false;
+        self.cfg.disable_all_traffic = false;
+        hook::set_initial_population(1.0, 1.0);
         self.freeze_world_photo = false;
         self.black_hole_mode = false;
         self.meteor_shower = false;
@@ -25050,6 +25247,16 @@ impl MenyooState {
         hook::set_loop_mask_ex2(0);
         self.sync_hook_loops();
         self.sync_bridge();
+        let pop_base = BRIDGE.title_image_base.load(Ordering::Relaxed);
+        if !hook::enqueue(MainThreadCmd::SetPedDensity(1.0)) && pop_base != 0 {
+            let _ = trainer::direct_set_ped_density(pop_base, &self.rvas, 1.0);
+        }
+        if !hook::enqueue(MainThreadCmd::SetVehDensity(1.0)) && pop_base != 0 {
+            let _ = trainer::direct_set_veh_density(pop_base, &self.rvas, 1.0);
+        }
+        if had_density_cfg_override {
+            let _ = self.cfg.save(&self.stuff_dir);
+        }
         let _ = hook::enqueue(MainThreadCmd::SetRadarZoomScale(1.0));
         let _ = hook::enqueue(MainThreadCmd::SetSnowCoverage(0.0));
         let _ = hook::enqueue(MainThreadCmd::ResetAllToVanilla);
@@ -25062,22 +25269,35 @@ impl MenyooState {
         );
     }
     fn pick_humanoid_ped_hash(&self, skip: usize) -> u64 {
-        let mut humanoids: Vec<u64> = self
-            .live_peds
-            .iter()
-            .filter(|p| p.is_loaded && p.category == crate::names::PedCatalogCategory::Npc)
-            .map(|p| p.hash64)
-            .collect();
-        if humanoids.is_empty() {
-            humanoids = self
+        // `v4.3.2` (`GH #187`): Never pick empty-model `Activity NPC` placeholders or `cs_*`
+        // cutscene-only models (which lack freeroam MetaPed drawables and spawn as floating guns).
+        // Prefer verified loaded `a_m_*`/`a_f_*`/`s_m_*`/`s_f_*`/`g_m_*`/`g_f_*` freeroam models.
+        for min_tier in [3u8, 2u8, 1u8] {
+            let humanoids: Vec<u64> = self
                 .live_peds
                 .iter()
-                .filter(|p| p.category != crate::names::PedCatalogCategory::Animal)
+                .filter(|p| {
+                    bodyguard_ped_candidate_tier(
+                        &p.model_name,
+                        &p.display_name,
+                        p.is_loaded,
+                        p.category,
+                    ) >= min_tier
+                })
                 .map(|p| p.hash64)
                 .collect();
+            if !humanoids.is_empty() {
+                return humanoids[skip % humanoids.len()];
+            }
         }
-        if !humanoids.is_empty() {
-            return humanoids[skip % humanoids.len()];
+        let non_animals: Vec<u64> = self
+            .live_peds
+            .iter()
+            .filter(|p| p.category != crate::names::PedCatalogCategory::Animal)
+            .map(|p| p.hash64)
+            .collect();
+        if !non_animals.is_empty() {
+            return non_animals[skip % non_animals.len()];
         }
         self.live_peds
             .get(skip)
@@ -25095,6 +25315,44 @@ impl MenyooState {
             let _ = trainer::direct_set_clock_time(base, &self.rvas, h, m, s);
         }
     }
+}
+
+/// Pure `v4.3.2` (`GH #187`) bodyguard/squad humanoid model filter:
+/// - `0`: excluded (`Animal`, empty `model_name`, `Activity NPC` placeholder, or `cs_*`/`csb_*` cutscene ped).
+/// - `3`: preferred loaded ambient/service/gang freeroam NPC (`a_m_*`, `a_f_*`, `s_m_*`, `s_f_*`, `g_m_*`, `g_f_*`).
+/// - `2`: other loaded freeroam NPC.
+/// - `1`: fallback non-animal, non-cutscene, non-empty model.
+#[inline]
+pub(crate) fn bodyguard_ped_candidate_tier(
+    model_name: &str,
+    display_name: &str,
+    is_loaded: bool,
+    category: crate::names::PedCatalogCategory,
+) -> u8 {
+    if category == crate::names::PedCatalogCategory::Animal {
+        return 0;
+    }
+    let m = model_name.trim();
+    if m.is_empty() || display_name.contains("Activity NPC") {
+        return 0;
+    }
+    let lower = m.to_ascii_lowercase();
+    if lower.starts_with("cs_") || lower.starts_with("csb_") {
+        return 0;
+    }
+    if is_loaded && category == crate::names::PedCatalogCategory::Npc {
+        if lower.starts_with("a_m_")
+            || lower.starts_with("a_f_")
+            || lower.starts_with("s_m_")
+            || lower.starts_with("s_f_")
+            || lower.starts_with("g_m_")
+            || lower.starts_with("g_f_")
+        {
+            return 3;
+        }
+        return 2;
+    }
+    1
 }
 
 /// Returns current local wall-clock `(hour, minute, second)` via Win32 `GetLocalTime`.
@@ -29303,7 +29561,7 @@ mod tests {
             (SubmenuId::WeaponOptions, 14),
             (SubmenuId::WorldOptions, 12),
             (SubmenuId::CoopOnline, 8),
-            (SubmenuId::CameraVisuals, 21),
+            (SubmenuId::CameraVisuals, 22),
             (SubmenuId::PluginsAndScripts, 5),
             (SubmenuId::Settings, 15),
         ];
@@ -30289,6 +30547,7 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/languages");
         let locales = [
             "en-US", "de-DE", "es-ES", "fr-FR", "it-IT", "pt-BR", "ru-RU", "tr-TR", "zh-CN",
+            "zh-TW",
         ];
         for loc in locales {
             std::fs::copy(
@@ -33229,5 +33488,269 @@ mod tests {
         s.poll_autopilot_status_toast(hook::AUTOPILOT_STATUS_UNSUPPORTED_VEH, 13);
         assert_eq!(s.toasts.len(), 2);
         assert_eq!(s.toasts[1].subtitle, "Road Vehicles Only");
+    }
+
+    #[cfg(not(feature = "coop-standalone"))]
+    #[test]
+    fn v432_wave1_f9_disable_block_all_density_reset_pad_shortcuts_and_fp_reset_tests() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_block_all = crate::config::block_all_game_input_while_open();
+        let prev_ctrl = crate::config::controller_support_enabled();
+        let prev_dis_pad = crate::config::disable_pad_shortcuts();
+        let prev_det_vk = BRIDGE.detached_cam_hotkey_vk.load(Ordering::Relaxed);
+        let prev_wp_pad = BRIDGE.waypoint_pad_combo.load(Ordering::Relaxed);
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("scratch")
+            .join(format!("test_v432_menu_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create D: scratch test dir");
+
+        let mut s = MenyooState::new_in_dir(dir.clone());
+        s.rvas.loaded = true;
+
+        let build_for = |st: &mut MenyooState, sub: SubmenuId| -> Vec<MenuItem> {
+            st.current_sub = sub;
+            st.build_items()
+        };
+
+        // 1. P0 F9 1-click Disable row present in SettingsInput, SettingsFreeCamBinds & CameraFreeCam
+        //    and persists immediately even when `sync_with_config == false`!
+        for sub in [
+            SubmenuId::SettingsInput,
+            SubmenuId::SettingsFreeCamBinds,
+            SubmenuId::CameraFreeCam,
+        ] {
+            let items = build_for(&mut s, sub);
+            let row = items
+                .iter()
+                .find(|it| it.label == "Disable Free Cam / Spooner Hotkey")
+                .unwrap_or_else(|| panic!("missing Disable Free Cam / Spooner Hotkey in {sub:?}"));
+            assert!(row.description.chars().count() <= 88);
+            assert!(matches!(&row.right, ItemRight::Tag(t) if t == "F9"));
+        }
+        s.cfg.sync_with_config = false;
+        s.execute(Action::DisableDetachedCamHotkey, 0);
+        assert_eq!(s.cfg.detached_cam_hotkey_vk, 0);
+        assert_eq!(BRIDGE.detached_cam_hotkey_vk.load(Ordering::Relaxed), 0);
+        assert_eq!(MenyooConfig::load(&dir).detached_cam_hotkey_vk, 0);
+        let row_disabled = build_for(&mut s, SubmenuId::SettingsInput)
+            .into_iter()
+            .find(|it| it.label == "Disable Free Cam / Spooner Hotkey")
+            .expect("row");
+        assert!(matches!(&row_disabled.right, ItemRight::Tag(t) if t == "Disabled"));
+
+        // Rebind to F10 then clear back to 0 via finish_rebind(0) while sync_with_config == false.
+        s.pending_rebind = Some(9);
+        s.finish_rebind(0x79);
+        assert_eq!(MenyooConfig::load(&dir).detached_cam_hotkey_vk, 0x79);
+        s.pending_rebind = Some(9);
+        s.finish_rebind(0);
+        assert_eq!(MenyooConfig::load(&dir).detached_cam_hotkey_vk, 0);
+
+        // 2. `@hossdaboss405` side-bug: block_all_game_input_while_open = false stays false across
+        //    ToggleControllerSupport, ToggleMouseSupport, disk reload, and hot_reload_all().
+        s.cfg.block_all_game_input_while_open = false;
+        crate::config::set_block_all_game_input_while_open(false);
+        let _ = s.cfg.save(&dir);
+        s.last_mouse_pos = Some((400, 300));
+        s.execute(Action::ToggleMouseSupport, 0);
+        assert!(s.last_mouse_pos.is_none());
+        assert!(!s.cfg.block_all_game_input_while_open);
+        assert!(!crate::config::block_all_game_input_while_open());
+        assert!(!MenyooConfig::load(&dir).block_all_game_input_while_open);
+        s.execute(Action::ToggleControllerSupport, 0);
+        assert!(!s.cfg.block_all_game_input_while_open);
+        assert!(!crate::config::block_all_game_input_while_open());
+        assert!(!MenyooConfig::load(&dir).block_all_game_input_while_open);
+        // Simulate stale atomic desync then verify hot_reload_all() resyncs atomic from INI!
+        crate::config::set_block_all_game_input_while_open(true);
+        s.hot_reload_all();
+        assert!(!s.cfg.block_all_game_input_while_open);
+        assert!(!crate::config::block_all_game_input_while_open());
+
+        // 3. PR #189 Classic Cues UI row & toggle persistence.
+        let sound_items = build_for(&mut s, SubmenuId::SettingsSound);
+        let cues_row = sound_items
+            .iter()
+            .find(|it| it.label == "Classic Cues")
+            .expect("Classic Cues row");
+        assert!(cues_row.description.chars().count() <= 88);
+        s.cfg.sync_with_config = true;
+        s.execute(Action::ToggleClassicCues, 0);
+        assert!(s.cfg.classic_cues);
+        assert!(MenyooConfig::load(&dir).classic_cues);
+
+        // 4. GH #191: ResetMenuSettings & reset_all_to_vanilla BOTH restore ped/veh density to 1.0
+        //    and persist restored density so reboot never re-applies empty streets!
+        s.disable_all_npcs = true;
+        s.disable_all_traffic = true;
+        s.ped_density = 0.0;
+        s.veh_density = 0.0;
+        s.decrease_peds = true;
+        s.decrease_vehs = true;
+        s.cfg.disable_all_npcs = true;
+        s.cfg.disable_all_traffic = true;
+        s.cfg.ped_density = 0.0;
+        s.cfg.veh_density = 0.0;
+        let _ = s.cfg.save(&dir);
+        s.execute(Action::ResetMenuSettings, 0);
+        assert!(!s.disable_all_npcs && !s.disable_all_traffic);
+        assert!(!s.decrease_peds && !s.decrease_vehs);
+        assert!((s.ped_density - 1.0).abs() < 1e-3 && (s.veh_density - 1.0).abs() < 1e-3);
+        let after_cfg_reset = MenyooConfig::load(&dir);
+        assert!((after_cfg_reset.veh_density - 1.0).abs() < 1e-3);
+        assert!(!after_cfg_reset.disable_all_traffic);
+
+        s.disable_all_traffic = true;
+        s.veh_density = 0.15;
+        s.cfg.disable_all_traffic = true;
+        s.cfg.veh_density = 0.15;
+        let _ = s.cfg.save(&dir);
+        s.reset_all_to_vanilla();
+        assert!(!s.disable_all_traffic && !s.cfg.disable_all_traffic);
+        assert!((s.veh_density - 1.0).abs() < 1e-3 && (s.cfg.veh_density - 1.0).abs() < 1e-3);
+        let after_vanilla = MenyooConfig::load(&dir);
+        assert!((after_vanilla.veh_density - 1.0).abs() < 1e-3);
+        assert!(!after_vanilla.disable_all_traffic);
+
+        // 5. GH #203 Waypoint Controller Combo & `@lucasmucas` Disable All Controller Shortcuts.
+        let ctrl_items = build_for(&mut s, SubmenuId::SettingsInput);
+        let wp_combo_row = ctrl_items
+            .iter()
+            .find(|it| it.label == "Waypoint Controller Combo")
+            .expect("Waypoint Controller Combo row");
+        assert!(wp_combo_row.description.chars().count() <= 88);
+        let dis_pad_row = ctrl_items
+            .iter()
+            .find(|it| it.label == "Disable All Controller Shortcuts")
+            .expect("Disable All Controller Shortcuts row");
+        assert!(dis_pad_row.description.chars().count() <= 88);
+        assert_eq!(s.cfg.waypoint_pad_combo, 0);
+        for expected in [1u8, 2, 3, 0] {
+            s.execute(Action::CycleWaypointPadCombo, 1);
+            assert_eq!(s.cfg.waypoint_pad_combo, expected);
+            assert_eq!(BRIDGE.waypoint_pad_combo.load(Ordering::Relaxed), expected);
+            assert_eq!(MenyooConfig::load(&dir).waypoint_pad_combo, expected);
+        }
+
+        s.manual_trans_pad_toggle = true;
+        s.fp_pad_toggle = true;
+        s.cfg.r3_random_voice = true;
+        s.cfg.telekinesis_unarmed_lt = true;
+        s.sync_hook_loops();
+        assert_ne!(hook::active_loop_mask_ex2() & hook::LOOP_EX2_MANUAL_TRANS_PAD_TOGGLE, 0);
+        assert_ne!(hook::active_loop_mask_ex2() & hook::LOOP_EX2_FP_PAD_TOGGLE, 0);
+
+        s.execute(Action::ToggleDisablePadShortcuts, 0);
+        assert!(s.cfg.disable_pad_shortcuts);
+        assert!(crate::config::disable_pad_shortcuts());
+        assert_eq!(hook::active_loop_mask_ex2() & hook::LOOP_EX2_MANUAL_TRANS_PAD_TOGGLE, 0);
+        assert_eq!(hook::active_loop_mask_ex2() & hook::LOOP_EX2_FP_PAD_TOGGLE, 0);
+        // Individual preferences preserved non-destructively and restored when toggled back OFF!
+        assert!(s.manual_trans_pad_toggle && s.fp_pad_toggle);
+        s.execute(Action::ToggleDisablePadShortcuts, 0);
+        assert!(!s.cfg.disable_pad_shortcuts);
+        assert_ne!(hook::active_loop_mask_ex2() & hook::LOOP_EX2_MANUAL_TRANS_PAD_TOGGLE, 0);
+        assert_ne!(hook::active_loop_mask_ex2() & hook::LOOP_EX2_FP_PAD_TOGGLE, 0);
+
+        // 6. GH #198 Stuck in First Person recovery action in BOTH CameraVisuals & PlayerControls.
+        for sub in [SubmenuId::CameraVisuals, SubmenuId::PlayerControls] {
+            let items = build_for(&mut s, sub);
+            let row = items
+                .iter()
+                .find(|it| it.label == "Force Third Person / Reset View Mode")
+                .unwrap_or_else(|| panic!("missing Force Third Person row in {sub:?}"));
+            assert!(row.description.chars().count() <= 88);
+        }
+        s.native_first_person = true;
+        s.first_person_mode = true;
+        s.first_person_in_vehicle_only = true;
+        s.cfg.first_person_in_vehicle_only = true;
+        s.detached_cam_mode = true;
+        s.freecam_enabled = true;
+        s.cam_fov_deg = 90.0;
+        s.native_fp_fov_deg = 85.0;
+        s.cfg.third_person_fov = 75.0;
+        s.cfg.tp_cam_enabled = true;
+        s.cfg.tp_cam_offset_x = 0.5;
+        s.cam_roll_deg = 15.0;
+        s.sync_hook_loops();
+        s.execute(Action::ForceThirdPersonResetView, 0);
+        assert!(!s.native_first_person);
+        assert!(!s.first_person_mode);
+        assert!(!s.first_person_in_vehicle_only && !s.cfg.first_person_in_vehicle_only);
+        assert!(!s.detached_cam_mode && !s.freecam_enabled);
+        assert_eq!(s.cam_fov_deg, 0.0);
+        assert_eq!(s.native_fp_fov_deg, 0.0);
+        assert_eq!(s.cfg.third_person_fov, 0.0);
+        assert!(!s.cfg.tp_cam_enabled && s.cfg.tp_cam_offset_x == 0.0);
+        assert_eq!(s.cam_roll_deg, 0.0);
+        assert_eq!(
+            hook::active_loop_mask_ex()
+                & (hook::LOOP_EX_NATIVE_FIRST_PERSON
+                    | hook::LOOP_EX_FIRST_PERSON
+                    | hook::LOOP_EX_DETACHED_CAM
+                    | hook::LOOP_EX_CAM_FOV_LOCK),
+            0
+        );
+        assert_eq!(
+            hook::active_loop_mask_ex2() & hook::LOOP_EX2_FIRST_PERSON_IN_VEHICLE,
+            0
+        );
+
+        // Cleanup & restore globals cleanly.
+        s.reset_all_to_vanilla();
+        crate::config::set_block_all_game_input_while_open(prev_block_all);
+        crate::config::set_controller_support_enabled(prev_ctrl);
+        crate::config::set_disable_pad_shortcuts(prev_dis_pad);
+        BRIDGE.detached_cam_hotkey_vk.store(prev_det_vk, Ordering::Relaxed);
+        BRIDGE.waypoint_pad_combo.store(prev_wp_pad, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(feature = "coop-standalone"))]
+    #[test]
+    fn v432_bodyguard_ped_filter_and_new_menu_actions() {
+        use crate::names::PedCatalogCategory;
+        // 1. GH #187: Cutscene/empty/activity/animal models excluded from random bodyguard picks;
+        //    loaded ambient/service/gang NPCs preferred (tier 3) over generic loaded NPCs (tier 2) and unloaded fallback (tier 1).
+        assert_eq!(bodyguard_ped_candidate_tier("", "Unknown", true, PedCatalogCategory::Npc), 0);
+        assert_eq!(bodyguard_ped_candidate_tier("a_m_m_beach_01", "Activity NPC", true, PedCatalogCategory::Npc), 0);
+        assert_eq!(bodyguard_ped_candidate_tier("cs_protag_01", "Cutscene", true, PedCatalogCategory::Npc), 0);
+        assert_eq!(bodyguard_ped_candidate_tier("csb_agent_01", "Cutscene B", true, PedCatalogCategory::Npc), 0);
+        assert_eq!(bodyguard_ped_candidate_tier("a_c_gator_01", "Gator", true, PedCatalogCategory::Animal), 0);
+        assert_eq!(bodyguard_ped_candidate_tier("a_m_m_beach_01", "Beach Guy", true, PedCatalogCategory::Npc), 3);
+        assert_eq!(bodyguard_ped_candidate_tier("s_m_y_cop_01", "Officer", true, PedCatalogCategory::Npc), 3);
+        assert_eq!(bodyguard_ped_candidate_tier("g_f_y_gang_01", "Gang Member", true, PedCatalogCategory::Npc), 3);
+        assert_eq!(bodyguard_ped_candidate_tier("ig_shopkeeper_01", "Shopkeeper", true, PedCatalogCategory::Npc), 2);
+        assert_eq!(bodyguard_ped_candidate_tier("ig_shopkeeper_01", "Shopkeeper", false, PedCatalogCategory::Npc), 1);
+
+        // 2. New v4.3.2 rows present in WeaponOptions & CashEditor submenus with <= 88 char descriptions.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("scratch")
+            .join(format!("test_v432_core_menu_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create D: scratch test dir");
+        let mut s = MenyooState::new_in_dir(dir.clone());
+        s.rvas.loaded = true;
+        s.current_sub = SubmenuId::WeaponCombatMod;
+        let wep_items = s.build_items();
+        let locker_row = wep_items
+            .iter()
+            .find(|it| it.label == "Remove All Weapons (Incl. Locker)")
+            .expect("missing Remove All Weapons (Incl. Locker) row");
+        assert!(locker_row.description.chars().count() <= 88);
+
+        s.current_sub = SubmenuId::CashEditor;
+        let cash_items = s.build_items();
+        let buckme_row = cash_items
+            .iter()
+            .find(|it| it.label == "Repair BuckMe Accounts")
+            .expect("missing Repair BuckMe Accounts row");
+        assert!(buckme_row.description.chars().count() <= 88);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

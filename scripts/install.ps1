@@ -33,7 +33,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$SCRIPT_VERSION = "v4.3.1"
+$SCRIPT_VERSION = "v4.3.2"
 $RepoRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
 
 function Copy-TreeLiteral([string]$SrcDir, [string]$DstDir) {
@@ -720,7 +720,9 @@ function Test-ExeImportsDx12([string]$ExePath) {
     }
 }
 
-function Find-CompanionDx12EngineDirs([string]$PickedDir) {
+function Find-CompanionDx12EngineDirs([string]$PickedDir, [int]$Depth = 0) {
+    if ($Depth -gt 3 -or (-not $PickedDir) -or (-not (Test-Path -LiteralPath $PickedDir -PathType Container))) { return @() }
+    $visited = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $found = New-Object System.Collections.ArrayList
 
@@ -730,8 +732,9 @@ function Find-CompanionDx12EngineDirs([string]$PickedDir) {
         try { $norm = (Resolve-Path -LiteralPath $CandDir).Path } catch { return }
         if ($norm.Equals($PickedDir, [System.StringComparison]::OrdinalIgnoreCase)) { return }
         if ($norm.Equals($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) { return }
+        if (-not $visited.Add($norm)) { return }
         if ($seen.Contains($norm)) { return }
-        if ((-not $IsUpgradeHint) -and (Test-IsDesktopLauncherRoot $norm).IsLauncherRoot) { return }
+        if ((Test-IsDesktopLauncherRoot $norm $true ($Depth + 1)).IsLauncherRoot) { return }
         $candExes = @(Get-ChildItem -LiteralPath $norm -Filter "*.exe" -File -ErrorAction SilentlyContinue |
             Where-Object {
                 ($_.Name -notmatch '^(menyoo-preview|unins|setup|vc_redist|dxsetup|crashpad|updater|elevat|helper)') -and
@@ -996,7 +999,7 @@ function Find-MenyooProxyDllsInDir([string]$Dir) {
             $hits.Add($norm)
         }
     }
-    foreach ($rel in @("dxgi.dll", "version.dll", "dxgi_chain.dll", "dinput8.dll", "winmm.dll", "dxgi-original.dll", "mods\MenyooDX12.dll", "mods\menyoo.dll", "plugins\dxgi.dll")) {
+    foreach ($rel in @("dxgi.dll", "version.dll", "dxgi_chain.dll", "dinput8.dll", "winmm.dll", "dxgi-original.dll", "MenyooDX12.dll", "MenyooDX12.asi", "mods\MenyooDX12.dll", "mods\MenyooDX12.asi", "mods\menyoo.dll", "plugins\dxgi.dll", "plugins\MenyooDX12.dll", "plugins\MenyooDX12.asi")) {
         & $checkFile (Join-Path $Dir $rel)
     }
     $modsDir = Join-Path $Dir "mods"
@@ -1004,8 +1007,71 @@ function Find-MenyooProxyDllsInDir([string]$Dir) {
         foreach ($mf in @(Get-ChildItem -LiteralPath $modsDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -ieq ".dll" -or $_.Extension -ieq ".asi" })) {
             & $checkFile $mf.FullName
         }
+        foreach ($mSub in @(Get-ChildItem -LiteralPath $modsDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -ine "menyooStuff" } | Select-Object -First 12)) {
+            foreach ($mf in @(Get-ChildItem -LiteralPath $mSub.FullName -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -ieq ".dll" -or $_.Extension -ieq ".asi" })) {
+                & $checkFile $mf.FullName
+            }
+        }
+    }
+    $pluginsDir = Join-Path $Dir "plugins"
+    if (Test-Path -LiteralPath $pluginsDir -PathType Container) {
+        foreach ($pf in @(Get-ChildItem -LiteralPath $pluginsDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -ieq ".dll" -or $_.Extension -ieq ".asi" })) {
+            & $checkFile $pf.FullName
+        }
     }
     return @($hits)
+}
+
+function Find-MenyooDirsRecursive(
+    [string]$RootDir,
+    [int]$MaxDepth,
+    [System.Collections.Generic.HashSet[string]]$VisitedDirs,
+    [System.Collections.ArrayList]$OutDirs,
+    [System.Collections.Generic.HashSet[string]]$OutSeen,
+    [string]$ExcludeDir = ""
+) {
+    if (-not $RootDir -or $MaxDepth -lt 0 -or (-not (Test-Path -LiteralPath $RootDir -PathType Container))) { return }
+    try { $startNorm = (Resolve-Path -LiteralPath $RootDir).Path.TrimEnd('\', '/') } catch { return }
+    $repoNorm = if ($RepoRoot) { $RepoRoot.TrimEnd('\', '/') } else { "" }
+    $exNorm = if ($ExcludeDir) { $ExcludeDir.TrimEnd('\', '/') } else { "" }
+    $skipSubRx = '^(\.|menyooStuff|cache|caches|shader_?cache|shaders|logs|data|saves|screenshots|dlcpacks|common|assets|textures|audio|media|videos|node_modules|__pycache__|CrashDumps|D3DSCache|GPUCache|Code Cache|CacheStorage|Service Worker|IndexedDB|Local Storage|Session Storage|blob_storage|WebStorage|EBWebView|Crashpad|Temp|tmp|Menyoo-Backup-.*|Menyoo-DX12.*|menyoo-dx12|Packages|Microsoft|Windows|ProgramData|Google|Mozilla|NVIDIA|AMD|Intel|Steam|EpicGamesLauncher|NuGet|pip|uv|npm|Yarn|Code|Discord|Spotify|Slack|Teams|OneDrive|Antigravity|Cursor|Claude|Windsurf|Python|Git|Common|Docker|Ollama|SquirrelTemp|ElevatedDiagnostics|ConnectedDevicesPlatform|Comms|Publishers|MenyooDX12|probes|scratch|dist)$'
+    $probeNames = @("dxgi.dll", "version.dll", "dxgi_chain.dll", "dinput8.dll", "winmm.dll", "dxgi-original.dll", "MenyooDX12.dll", "MenyooDX12.asi", "menyooStuff", "mods", "plugins")
+
+    $queue = New-Object 'System.Collections.Generic.Queue[object]'
+    $queue.Enqueue([PSCustomObject]@{ Dir = $startNorm; Depth = 0 })
+
+    while ($queue.Count -gt 0) {
+        $item = $queue.Dequeue()
+        $cur = $item.Dir
+        $dep = [int]$item.Depth
+        if ($dep -gt $MaxDepth) { continue }
+        if ($repoNorm -and ($cur.Equals($repoNorm, [System.StringComparison]::OrdinalIgnoreCase) -or $cur.StartsWith("$repoNorm\", [System.StringComparison]::OrdinalIgnoreCase))) { continue }
+        if (-not $VisitedDirs.Add($cur)) { continue }
+
+        # Fast-path presence check before inspecting PE markers inside Test-HasMenyooInstall.
+        $hasProbe = $false
+        foreach ($pn in $probeNames) {
+            if (Test-Path -LiteralPath (Join-Path $cur $pn)) {
+                $hasProbe = $true
+                break
+            }
+        }
+        if ($hasProbe) {
+            $skipSelf = $exNorm -and $cur.Equals($exNorm, [System.StringComparison]::OrdinalIgnoreCase)
+            if ((-not $skipSelf) -and (-not $OutSeen.Contains($cur)) -and (Test-HasMenyooInstall $cur)) {
+                [void]$OutSeen.Add($cur)
+                [void]$OutDirs.Add($cur)
+            }
+        }
+
+        if ($dep -ge $MaxDepth) { continue }
+        foreach ($sub in @(Get-ChildItem -LiteralPath $cur -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 40)) {
+            # Skip NTFS junctions / symlinks so directory cycles can never loop or escape root.
+            if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            if ($sub.Name -match $skipSubRx) { continue }
+            $queue.Enqueue([PSCustomObject]@{ Dir = $sub.FullName.TrimEnd('\', '/'); Depth = ($dep + 1) })
+        }
+    }
 }
 
 function Find-SurvivingMenyooCopies([string]$ExcludeDir) {
@@ -1014,48 +1080,43 @@ function Find-SurvivingMenyooCopies([string]$ExcludeDir) {
         try { $exNorm = (Resolve-Path -LiteralPath $ExcludeDir).Path.TrimEnd('\', '/') } catch { $exNorm = $ExcludeDir.TrimEnd('\', '/') }
     }
     $repoNorm = if ($RepoRoot) { $RepoRoot.TrimEnd('\', '/') } else { "" }
-    $scanDirs = New-Object System.Collections.Generic.List[string]
+    $scanDirs = New-Object System.Collections.ArrayList
     $dirSeen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $visitedRec = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $addScanDir = {
         param([string]$D)
         if (-not $D -or (-not (Test-Path -LiteralPath $D -PathType Container))) { return }
         try { $n = (Resolve-Path -LiteralPath $D).Path.TrimEnd('\', '/') } catch { return }
         if ($exNorm -and $n.Equals($exNorm, [System.StringComparison]::OrdinalIgnoreCase)) { return }
         if ($repoNorm -and ($n.Equals($repoNorm, [System.StringComparison]::OrdinalIgnoreCase) -or $n.StartsWith("$repoNorm\", [System.StringComparison]::OrdinalIgnoreCase))) { return }
-        if ($dirSeen.Add($n)) { $scanDirs.Add($n) }
+        if ($dirSeen.Add($n)) { [void]$scanDirs.Add($n) }
     }
     if ($exNorm) {
-        foreach ($sub in @("bin", "bin\x64", "bins", "bins\x64")) { & $addScanDir (Join-Path $exNorm $sub) }
-        $childBins = Join-Path $exNorm "bins"
-        if (Test-Path -LiteralPath $childBins -PathType Container) {
-            foreach ($cb in @(Get-ChildItem -LiteralPath $childBins -Directory -ErrorAction SilentlyContinue | Select-Object -First 12)) {
-                & $addScanDir $cb.FullName
-                & $addScanDir (Join-Path $cb.FullName "bin")
-            }
-        }
-        $par = Split-Path -Parent $exNorm
-        if ($par -and $par.Length -gt 3 -and (Test-Path -LiteralPath $par -PathType Container)) {
-            & $addScanDir $par
-            foreach ($sub in @("bin", "bin\x64", "bins", "bins\x64")) { & $addScanDir (Join-Path $par $sub) }
-            $parBins = Join-Path $par "bins"
-            if (Test-Path -LiteralPath $parBins -PathType Container) {
-                foreach ($pb in @(Get-ChildItem -LiteralPath $parBins -Directory -ErrorAction SilentlyContinue | Select-Object -First 12)) {
-                    & $addScanDir $pb.FullName
-                    & $addScanDir (Join-Path $pb.FullName "bin")
-                }
-            }
+        # Cycle-safe depth <= 4 recursive scan inside $exNorm itself (catches engines\*, runners\*, bin\*, mods\*, etc.).
+        Find-MenyooDirsRecursive $exNorm 4 $visitedRec $scanDirs $dirSeen $exNorm
+
+        # Walk up to nearest launcher/container root (e.g. if uninstalling from <Launcher>\engines\v1\bin\ or <Launcher>\bin\)
+        # and run a cycle-safe depth <= 4 scan there too so sibling engine builds & root mods\ copies are always surfaced!
+        $containerRoot = ""
+        $curUp = $exNorm
+        for ($up = 0; $up -lt 3; $up++) {
+            $par = Split-Path -Parent $curUp
+            if (-not $par -or $par.Length -le 3 -or (-not (Test-Path -LiteralPath $par -PathType Container))) { break }
             $parLeaf = Split-Path -Leaf $par
-            if ($parLeaf -match '^(?i)bins?$') {
-                $grand = Split-Path -Parent $par
-                if ($grand -and $grand.Length -gt 3 -and (Test-Path -LiteralPath $grand -PathType Container)) {
-                    & $addScanDir $grand
-                    foreach ($sub in @("bin", "bin\x64", "bins", "bins\x64")) { & $addScanDir (Join-Path $grand $sub) }
-                }
-                foreach ($sib in @(Get-ChildItem -LiteralPath $par -Directory -ErrorAction SilentlyContinue | Select-Object -First 12)) {
-                    & $addScanDir $sib.FullName
-                    & $addScanDir (Join-Path $sib.FullName "bin")
-                }
+            # Never recursively scan broad root/user/AppData directories directly as a single launcher tree.
+            if ($parLeaf -match '^(?i)(Local|Roaming|AppData|Users|Downloads|Desktop|Documents|Games|LAUNCHERS|Programs|Program Files|Program Files \(x86\))$') {
+                break
             }
+            & $addScanDir $par
+            $curLeaf = Split-Path -Leaf $curUp
+            if (($curLeaf -match '^(?i)(bin|bins|x64|engine|engines|runner|runners|runtime|builds|versions|mods)$') -or
+                (Test-IsDesktopLauncherRoot $par $true 2).IsLauncherRoot) {
+                $containerRoot = $par
+            }
+            $curUp = $par
+        }
+        if ($containerRoot) {
+            Find-MenyooDirsRecursive $containerRoot 4 $visitedRec $scanDirs $dirSeen $exNorm
         }
     }
     foreach ($otherInst in @(Find-InstalledMenyooDirs)) { & $addScanDir $otherInst }
@@ -2056,7 +2117,9 @@ function Test-IsCargoBuildDir([string]$Dir) {
     return $false
 }
 
-function Find-NonCargoRuntimeCandidates([string]$CargoDir) {
+function Find-NonCargoRuntimeCandidates([string]$CargoDir, [int]$Depth = 0) {
+    if ($Depth -gt 3 -or (-not $CargoDir) -or (-not (Test-Path -LiteralPath $CargoDir -PathType Container))) { return @() }
+    $visited = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $found = New-Object System.Collections.ArrayList
     $tryRuntimeDir = {
@@ -2064,9 +2127,10 @@ function Find-NonCargoRuntimeCandidates([string]$CargoDir) {
         if (-not $CandDir -or (-not (Test-Path -LiteralPath $CandDir -PathType Container))) { return }
         try { $norm = (Resolve-Path -LiteralPath $CandDir).Path } catch { return }
         if ($norm.Equals($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) { return }
+        if (-not $visited.Add($norm)) { return }
         if (Test-IsCargoBuildDir $norm) { return }
         if ($seen.Contains($norm)) { return }
-        if ((-not $IsUpgradeHint) -and (Test-IsDesktopLauncherRoot $norm).IsLauncherRoot) { return }
+        if ((Test-IsDesktopLauncherRoot $norm $true ($Depth + 1)).IsLauncherRoot) { return }
         $candExes = @(Get-ChildItem -LiteralPath $norm -Filter "*.exe" -File -ErrorAction SilentlyContinue |
             Where-Object { ($_.Name -notmatch '^(menyoo-preview|unins|setup|vc_redist|dxsetup|crashpad|updater|elevat|helper)') -and ($_.Name -notmatch '(?i)(launcher|launcher-setup|setup|installer[^\\]*)\.exe$') } |
             Sort-Object LastWriteTime -Descending |
@@ -2103,8 +2167,8 @@ function Find-NonCargoRuntimeCandidates([string]$CargoDir) {
     return @($found)
 }
 
-function Test-IsDesktopLauncherRoot([string]$Dir) {
-    if (-not $Dir -or (-not (Test-Path -LiteralPath $Dir -PathType Container))) {
+function Test-IsDesktopLauncherRoot([string]$Dir, [bool]$SkipCompanionScan = $false, [int]$Depth = 0) {
+    if ($Depth -gt 3 -or (-not $Dir) -or (-not (Test-Path -LiteralPath $Dir -PathType Container))) {
         return [PSCustomObject]@{ IsLauncherRoot = $false; Reasons = @(); HasModsDir = $false; HasEnginesDir = $false; EngineCandidates = @() }
     }
     try { $norm = (Resolve-Path -LiteralPath $Dir).Path.TrimEnd('\', '/') } catch { $norm = $Dir.TrimEnd('\', '/') }
@@ -2133,19 +2197,21 @@ function Test-IsDesktopLauncherRoot([string]$Dir) {
                          (Test-Path -LiteralPath (Join-Path $norm "D3D12Core.dll") -PathType Leaf)) -and ($nonWrapExes.Count -gt 0)
     $directDx12Exes = @($nonWrapExes | Where-Object { Test-ExeImportsDx12 $_.FullName })
 
-    # Only scan local engine subfolders inside $norm (engines\*\bin\, bins\, bin\, etc.) when markers or launcher EXEs exist.
+    # Only scan local engine subfolders inside $norm (engines\*\bin\, bins\, bin\, etc.) when not nested inside a companion scan.
     $engineCands = @()
     $strongMarkers = ($hasEnginesDir -or $hasInternalDir -or $hasWebView2 -or $hasElectron)
-    if ($strongMarkers -or ($launcherExes.Count -gt 0 -and $directDx12Exes.Count -eq 0 -and (-not $hasDirectAgility))) {
-        $allComp = @(Find-CompanionDx12EngineDirs $norm)
+    if ((-not $SkipCompanionScan) -and ($Depth -lt 3) -and ($strongMarkers -or ($launcherExes.Count -gt 0 -and $directDx12Exes.Count -eq 0 -and (-not $hasDirectAgility)))) {
+        $allComp = @(Find-CompanionDx12EngineDirs $norm ($Depth + 1))
         $localComp = @($allComp | Where-Object { $_.Dir.StartsWith("$norm\", [System.StringComparison]::OrdinalIgnoreCase) })
         $engineCands = if ($localComp.Count -gt 0) { $localComp } else { $allComp }
     }
 
+    $hasLocalBinSub = (Test-Path -LiteralPath (Join-Path $norm "bin") -PathType Container) -or
+                      (Test-Path -LiteralPath (Join-Path $norm "bins") -PathType Container)
     $isLauncherRoot = $false
     if ($strongMarkers -and (-not $hasDirectAgility)) {
         $isLauncherRoot = $true
-    } elseif (($launcherExes.Count -gt 0) -and ($directDx12Exes.Count -eq 0) -and (-not $hasDirectAgility) -and ($hasModsDir -or $engineCands.Count -gt 0)) {
+    } elseif (($launcherExes.Count -gt 0) -and ($directDx12Exes.Count -eq 0) -and (-not $hasDirectAgility) -and ($hasModsDir -or $hasLocalBinSub -or $engineCands.Count -gt 0)) {
         $reasons.Add("launcher executable ($($launcherExes[0].Name))")
         $isLauncherRoot = $true
     }
@@ -3115,7 +3181,7 @@ function Write-UninstallMenyooCmd([string]$DstPath) {
 title Menyoo DX12 - Uninstaller
 echo Removing Menyoo DX12 (proxy DLL, menyooStuff, Update-Menyoo.cmd, Uninstall-Menyoo.cmd)...
 set "MENYOO_UNINST_DIR=%~dp0"
-powershell -NoProfile -Command "$d=$env:MENYOO_UNINST_DIR;if($d.Length -gt 3){$d=$d.TrimEnd('\','/')};function IsM([string]$p){try{$fi=Get-Item -LiteralPath $p -ErrorAction Stop;if($fi.Length -lt 16 -or $fi.Length -gt 32MB){return $false};try{$vi=$fi.VersionInfo;if($vi -and (($vi.ProductName -match '(?i)Menyoo\s*DX12') -or ($vi.InternalName -ieq 'menyoo_dx12_proxy') -or ($vi.FileDescription -match '(?i)Menyoo\s*DX12'))){return $true}}catch{};$fs=[IO.File]::Open($p,'Open','Read',[IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete);try{$b=New-Object byte[] $fs.Length;$n=$fs.Read($b,0,$b.Length)}finally{$fs.Dispose()};$a=[Text.Encoding]::ASCII.GetString($b,0,$n);if($a.IndexOf('MenyooDX12ProxyMarker') -ge 0 -or $a.IndexOf('menyoo_proxy.log') -ge 0 -or $a.IndexOf('menyoo_dx12_proxy') -ge 0){return $true};$el=($n -band -2);if($el -ge 22){$u=[Text.Encoding]::Unicode.GetString($b,0,$el);if($u.IndexOf('Menyoo DX12') -ge 0 -or $u.IndexOf('menyoo_dx12_proxy') -ge 0){return $true}}}catch{};return $false};$cands=New-Object System.Collections.Generic.List[string];foreach($r in @('dxgi.dll','version.dll','dxgi_chain.dll','dinput8.dll','winmm.dll','dxgi-original.dll','mods\MenyooDX12.dll','mods\menyoo.dll','plugins\dxgi.dll')){$p=Join-Path $d $r;if(Test-Path -LiteralPath $p -PathType Leaf){$cands.Add($p)}};$md=Join-Path $d 'mods';if(Test-Path -LiteralPath $md -PathType Container){foreach($mf in @(Get-ChildItem -LiteralPath $md -File -ErrorAction SilentlyContinue|Where-Object{$_.Extension -ieq '.dll' -or $_.Extension -ieq '.asi'})){if(-not $cands.Contains($mf.FullName)){$cands.Add($mf.FullName)}}};foreach($p in $cands){if(IsM $p){try{Remove-Item -LiteralPath $p -Force;Write-Host ('Removed Menyoo '+$p.Substring($d.Length).TrimStart('\','/'))}catch{Write-Host ('Could not remove '+$p+': '+$_.Exception.Message)}}elseif($p -match '(?i)\\(dxgi|version)\.dll$'){Write-Host ('Skipped '+[IO.Path]::GetFileName($p)+' - non-Menyoo file left untouched.')}}"
+powershell -NoProfile -Command "$d=$env:MENYOO_UNINST_DIR;if($d.Length -gt 3){$d=$d.TrimEnd('\','/')};function IsM([string]$p){try{$fi=Get-Item -LiteralPath $p -ErrorAction Stop;if($fi.Length -lt 16 -or $fi.Length -gt 32MB){return $false};try{$vi=$fi.VersionInfo;if($vi -and (($vi.ProductName -match '(?i)Menyoo\s*DX12') -or ($vi.InternalName -ieq 'menyoo_dx12_proxy') -or ($vi.FileDescription -match '(?i)Menyoo\s*DX12'))){return $true}}catch{};$fs=[IO.File]::Open($p,'Open','Read',[IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete);try{$b=New-Object byte[] $fs.Length;$n=$fs.Read($b,0,$b.Length)}finally{$fs.Dispose()};$a=[Text.Encoding]::ASCII.GetString($b,0,$n);if($a.IndexOf('MenyooDX12ProxyMarker') -ge 0 -or $a.IndexOf('menyoo_proxy.log') -ge 0 -or $a.IndexOf('menyoo_dx12_proxy') -ge 0){return $true};$el=($n -band -2);if($el -ge 22){$u=[Text.Encoding]::Unicode.GetString($b,0,$el);if($u.IndexOf('Menyoo DX12') -ge 0 -or $u.IndexOf('menyoo_dx12_proxy') -ge 0){return $true}}}catch{};return $false};$cands=New-Object System.Collections.Generic.List[string];foreach($r in @('dxgi.dll','version.dll','dxgi_chain.dll','dinput8.dll','winmm.dll','dxgi-original.dll','mods\MenyooDX12.dll','mods\menyoo.dll','plugins\dxgi.dll','plugins\MenyooDX12.dll')){$p=Join-Path $d $r;if(Test-Path -LiteralPath $p -PathType Leaf){$cands.Add($p)}};foreach($sub in @('mods','plugins')){$md=Join-Path $d $sub;if(Test-Path -LiteralPath $md -PathType Container){foreach($mf in @(Get-ChildItem -LiteralPath $md -File -ErrorAction SilentlyContinue|Where-Object{$_.Extension -ieq '.dll' -or $_.Extension -ieq '.asi'})){if(-not $cands.Contains($mf.FullName)){$cands.Add($mf.FullName)}}}};foreach($p in $cands){if(IsM $p){try{Remove-Item -LiteralPath $p -Force;Write-Host ('Removed Menyoo '+$p.Substring($d.Length).TrimStart('\','/'))}catch{Write-Host ('Could not remove '+$p+': '+$_.Exception.Message)}}elseif($p -match '(?i)\\(dxgi|version)\.dll$'){Write-Host ('Skipped '+[IO.Path]::GetFileName($p)+' - non-Menyoo file left untouched.')}}"
 if exist "%~dp0dxgi.dll.old.*" del /f /q "%~dp0dxgi.dll.old.*" >nul 2>&1
 if exist "%~dp0version.dll.old.*" del /f /q "%~dp0version.dll.old.*" >nul 2>&1
 if exist "%~dp0dinput8.dll.old.*" del /f /q "%~dp0dinput8.dll.old.*" >nul 2>&1
@@ -3138,6 +3204,14 @@ if exist "%~dp0menyooStuff\.menyoo_chained_from_thirdparty_dxgi" (
 if exist "%~dp0dxgi.dll.bak" if not exist "%~dp0dxgi.dll" (
     ren "%~dp0dxgi.dll.bak" "dxgi.dll"
     echo Restored previous dxgi.dll from backup.
+)
+if exist "%~dp0dxgi.dll.menyoo_backup" if not exist "%~dp0dxgi.dll" (
+    ren "%~dp0dxgi.dll.menyoo_backup" "dxgi.dll"
+    echo Restored previous dxgi.dll from .menyoo_backup.
+)
+if exist "%~dp0version.dll.menyoo_backup" if not exist "%~dp0version.dll" (
+    ren "%~dp0version.dll.menyoo_backup" "version.dll"
+    echo Restored previous version.dll from .menyoo_backup.
 )
 if exist "%~dp0menyooStuff\.menyoo_chained_from_ultrawide" (
     if exist "%~dp0dxgi_chain.dll" if not exist "%~dp0ultrawide\dxgi.dll" (
@@ -3184,7 +3258,7 @@ if exist "%~dp0mods\menyooStuff" (
         echo Skipped removing mods\menyooStuff because user-data backup failed.
     )
 )
-powershell -NoProfile -Command "$d=$env:MENYOO_UNINST_DIR;if($d.Length -gt 3){$d=$d.TrimEnd('\','/')};function IsM([string]$p){try{$fi=Get-Item -LiteralPath $p -ErrorAction Stop;if($fi.Length -lt 16 -or $fi.Length -gt 32MB){return $false};try{$vi=$fi.VersionInfo;if($vi -and (($vi.ProductName -match '(?i)Menyoo\s*DX12') -or ($vi.InternalName -ieq 'menyoo_dx12_proxy'))){return $true}}catch{};$fs=[IO.File]::Open($p,'Open','Read',[IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete);try{$b=New-Object byte[] $fs.Length;$n=$fs.Read($b,0,$b.Length)}finally{$fs.Dispose()};$a=[Text.Encoding]::ASCII.GetString($b,0,$n);if($a.IndexOf('MenyooDX12ProxyMarker') -ge 0 -or $a.IndexOf('menyoo_proxy.log') -ge 0 -or $a.IndexOf('menyoo_dx12_proxy') -ge 0){return $true};$el=($n -band -2);if($el -ge 22){$u=[Text.Encoding]::Unicode.GetString($b,0,$el);if($u.IndexOf('Menyoo DX12') -ge 0 -or $u.IndexOf('menyoo_dx12_proxy') -ge 0){return $true}}}catch{};return $false};$dirs=New-Object System.Collections.Generic.List[string];$seen=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase);$add={param($x);if($x -and (Test-Path -LiteralPath $x -PathType Container)){try{$n=(Resolve-Path -LiteralPath $x).Path.TrimEnd('\','/')}catch{return};if((-not $n.Equals($d,[StringComparison]::OrdinalIgnoreCase)) -and $seen.Add($n)){$dirs.Add($n)}}};foreach($s in @('bin','bin\x64','bins','bins\x64')){& $add (Join-Path $d $s)};$cb=Join-Path $d 'bins';if(Test-Path -LiteralPath $cb -PathType Container){foreach($c in @(Get-ChildItem -LiteralPath $cb -Directory -ErrorAction SilentlyContinue|Select-Object -First 12)){& $add $c.FullName;& $add (Join-Path $c.FullName 'bin')}};$par=Split-Path -Parent $d;if($par -and $par.Length -gt 3){& $add $par;foreach($s in @('bin','bin\x64','bins','bins\x64')){& $add (Join-Path $par $s)};$pb=Join-Path $par 'bins';if(Test-Path -LiteralPath $pb -PathType Container){foreach($c in @(Get-ChildItem -LiteralPath $pb -Directory -ErrorAction SilentlyContinue|Select-Object -First 12)){& $add $c.FullName;& $add (Join-Path $c.FullName 'bin')}};if((Split-Path -Leaf $par) -match '^(?i)bins?$'){foreach($c in @(Get-ChildItem -LiteralPath $par -Directory -ErrorAction SilentlyContinue|Select-Object -First 12)){& $add $c.FullName;& $add (Join-Path $c.FullName 'bin')}}};$hits=New-Object System.Collections.Generic.List[string];foreach($sd in $dirs){foreach($r in @('dxgi.dll','version.dll','dxgi_chain.dll','dinput8.dll','winmm.dll','dxgi-original.dll','mods\MenyooDX12.dll','mods\menyoo.dll','plugins\dxgi.dll')){$fp=Join-Path $sd $r;if((Test-Path -LiteralPath $fp -PathType Leaf) -and (IsM $fp)){$hits.Add($fp)}};$md=Join-Path $sd 'mods';if(Test-Path -LiteralPath $md -PathType Container){foreach($mf in @(Get-ChildItem -LiteralPath $md -File -ErrorAction SilentlyContinue|Where-Object{$_.Extension -ieq '.dll' -or $_.Extension -ieq '.asi'})){if((-not $hits.Contains($mf.FullName)) -and (IsM $mf.FullName)){$hits.Add($mf.FullName)}}}};if($hits.Count -gt 0){Write-Host ('[!] WARNING: Found '+$hits.Count+' other surviving Menyoo DLL copy/copies in nearby runner folder(s):');foreach($h in $hits){Write-Host ('    -> '+$h)};Write-Host '    Delete those copies or run Uninstall-Menyoo.cmd there too so Menyoo stops loading!'}"
+powershell -NoProfile -Command "$d=$env:MENYOO_UNINST_DIR;if($d.Length -gt 3){$d=$d.TrimEnd('\','/')};function IsM([string]$p){try{$fi=Get-Item -LiteralPath $p -ErrorAction Stop;if($fi.Length -lt 16 -or $fi.Length -gt 32MB){return $false};try{$vi=$fi.VersionInfo;if($vi -and (($vi.ProductName -match '(?i)Menyoo\s*DX12') -or ($vi.InternalName -ieq 'menyoo_dx12_proxy'))){return $true}}catch{};$fs=[IO.File]::Open($p,'Open','Read',[IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete);try{$b=New-Object byte[] $fs.Length;$n=$fs.Read($b,0,$b.Length)}finally{$fs.Dispose()};$a=[Text.Encoding]::ASCII.GetString($b,0,$n);if($a.IndexOf('MenyooDX12ProxyMarker') -ge 0 -or $a.IndexOf('menyoo_proxy.log') -ge 0 -or $a.IndexOf('menyoo_dx12_proxy') -ge 0){return $true};$el=($n -band -2);if($el -ge 22){$u=[Text.Encoding]::Unicode.GetString($b,0,$el);if($u.IndexOf('Menyoo DX12') -ge 0 -or $u.IndexOf('menyoo_dx12_proxy') -ge 0){return $true}}}catch{};return $false};$skipRx='^(\.|menyooStuff|cache|caches|shaders|logs|data|saves|screenshots|dlcpacks|common|assets|textures|node_modules|__pycache__|CrashDumps|D3DSCache|GPUCache|EBWebView|Temp|tmp|Menyoo-Backup-.*)$';$dirs=New-Object System.Collections.Generic.List[string];$seen=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase);$walk={param($root,$maxD);if(-not $root -or -not (Test-Path -LiteralPath $root -PathType Container)){return};$q=New-Object 'System.Collections.Generic.Queue[object]';$q.Enqueue([PSCustomObject]@{P=$root.TrimEnd('\','/');D=0});while($q.Count -gt 0){$it=$q.Dequeue();if($it.D -gt $maxD){continue};if(-not $seen.Add($it.P)){continue};if(-not $it.P.Equals($d,[StringComparison]::OrdinalIgnoreCase)){$dirs.Add($it.P)};if($it.D -ge $maxD){continue};foreach($c in @(Get-ChildItem -LiteralPath $it.P -Directory -ErrorAction SilentlyContinue|Select-Object -First 40)){if(($c.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){continue};if($c.Name -match $skipRx){continue};$q.Enqueue([PSCustomObject]@{P=$c.FullName.TrimEnd('\','/');D=($it.D+1)})}}};& $walk $d 4;$par=Split-Path -Parent $d;if($par -and $par.Length -gt 3 -and ((Split-Path -Leaf $par) -notmatch '^(?i)(Local|Roaming|AppData|Users|Downloads|Desktop|Documents|Games|LAUNCHERS|Programs)$')){& $walk $par 4};$hits=New-Object System.Collections.Generic.List[string];foreach($sd in $dirs){foreach($r in @('dxgi.dll','version.dll','dxgi_chain.dll','dinput8.dll','winmm.dll','dxgi-original.dll','MenyooDX12.dll','MenyooDX12.asi','mods\MenyooDX12.dll','mods\MenyooDX12.asi','mods\menyoo.dll','plugins\dxgi.dll','plugins\MenyooDX12.dll')){$fp=Join-Path $sd $r;if((Test-Path -LiteralPath $fp -PathType Leaf) -and (IsM $fp)){$hits.Add($fp)}};foreach($sub in @('mods','plugins')){$md=Join-Path $sd $sub;if(Test-Path -LiteralPath $md -PathType Container){foreach($mf in @(Get-ChildItem -LiteralPath $md -File -ErrorAction SilentlyContinue|Where-Object{$_.Extension -ieq '.dll' -or $_.Extension -ieq '.asi'})){if((-not $hits.Contains($mf.FullName)) -and (IsM $mf.FullName)){$hits.Add($mf.FullName)}}}}};if($hits.Count -gt 0){Write-Host ('[!] WARNING: Found '+$hits.Count+' other surviving Menyoo DLL copy/copies in nearby runner folder(s):');foreach($h in $hits){Write-Host ('    -> '+$h)};Write-Host '    Delete those copies or run Uninstall-Menyoo.cmd there too so Menyoo stops loading!';Write-Host '    Note (mods\ / ASI loaders): renaming a .dll inside mods\ still loads it -- delete or move it out of mods\!'}"
 netsh advfirewall firewall show rule name="Menyoo DX12 Co-Op UDP" >nul 2>&1
 if not errorlevel 1 (
     netsh advfirewall firewall delete rule name="Menyoo DX12 Co-Op UDP" >nul 2>&1
@@ -3213,7 +3287,7 @@ function Test-HasMenyooInstall([string]$Dir) {
         # Never treat the Release ZIP extraction folder itself as an installed game folder!
         if ($norm.Equals($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
     } catch { return $false }
-    foreach ($mRel in @("menyooStuff\.menyoo_dxgi_installed", "menyooStuff\.menyoo_version_installed", "menyooStuff\.menyoo_mods_installed", "mods\menyooStuff\.menyoo_mods_installed")) {
+    foreach ($mRel in @("menyooStuff\.menyoo_dxgi_installed", "menyooStuff\.menyoo_version_installed", "menyooStuff\.menyoo_mods_installed", "mods\menyooStuff\.menyoo_mods_installed", "menyooStuff\version.txt", "menyooStuff\menyoo_proxy.log", "mods\menyooStuff\version.txt", "mods\menyooStuff\menyoo_proxy.log")) {
         if (Test-Path -LiteralPath (Join-Path $Dir $mRel) -PathType Leaf) { return $true }
     }
     if (@(Find-MenyooProxyDllsInDir $Dir).Count -gt 0) { return $true }
@@ -3222,12 +3296,15 @@ function Test-HasMenyooInstall([string]$Dir) {
 
 function Find-InstalledMenyooDirs {
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $visitedRoots = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $visitedRec = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $found = New-Object System.Collections.ArrayList
+    $skipScanDirRx = '^(\.|Menyoo-DX12|menyoo-dx12|menyooStuff|Windows|ProgramData|\$Recycle\.Bin|System Volume Information|Microsoft|Packages|Temp|Programs|Google|Mozilla|NVIDIA|AMD|Intel|Steam|EpicGamesLauncher|CrashDumps|D3DSCache|NuGet|pip|uv|cache|npm|Yarn|node_modules|probes|scratch|target|dist|Code|Discord|Spotify|Slack|Teams|OneDrive|Antigravity|Cursor|Claude|Windsurf|Python|Git|Common|Docker|Ollama|ElevatedDiagnostics|ConnectedDevicesPlatform|Comms|Publishers|SquirrelTemp|MenyooDX12)'
 
     $tryAdd = {
         param([string]$CandDir)
         if (-not $CandDir -or (-not (Test-Path -LiteralPath $CandDir -PathType Container))) { return }
-        try { $norm = (Resolve-Path -LiteralPath $CandDir).Path } catch { return }
+        try { $norm = (Resolve-Path -LiteralPath $CandDir).Path.TrimEnd('\', '/') } catch { return }
         if ($seen.Contains($norm)) { return }
         if (Test-HasMenyooInstall $norm) {
             [void]$seen.Add($norm)
@@ -3235,64 +3312,64 @@ function Find-InstalledMenyooDirs {
         }
     }
 
+    # Cycle-safe depth <= 4 recursive scan inside any launcher/runner root (catches engines\*, runners\*, bin\*, mods\*, etc.).
     $scanRoot = {
-        param([string]$Root)
+        param([string]$Root, [int]$MaxDepth = 4)
         if (-not $Root -or (-not (Test-Path -LiteralPath $Root -PathType Container))) { return }
-        foreach ($sub in @("", "engine", "bins", "bins\x64", "bin", "bin\x64", "Binaries\Win64", "app", "runtime", "runner", "current", "latest", "release", "target\release", "target\diagfast", "target\diag")) {
-            $d = if ($sub) { Join-Path $Root $sub } else { $Root }
-            & $tryAdd $d
-        }
-        foreach ($verContainer in @("bins", "builds", "versions", "runtime", "releases", "runners", "engines", "apps")) {
-            $vcDir = Join-Path $Root $verContainer
-            if (Test-Path -LiteralPath $vcDir -PathType Container) {
-                foreach ($verSub in @(Get-ChildItem -LiteralPath $vcDir -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 6)) {
-                    & $tryAdd $verSub.FullName
-                    & $tryAdd (Join-Path $verSub.FullName "bins")
-                    & $tryAdd (Join-Path $verSub.FullName "bin")
-                }
-            }
-        }
-        $targetDir = Join-Path $Root "target"
-        if (Test-Path -LiteralPath $targetDir -PathType Container) {
-            foreach ($proj in @(Get-ChildItem -LiteralPath $targetDir -Directory -ErrorAction SilentlyContinue)) {
-                & $tryAdd $proj.FullName
-                foreach ($prof in @("release", "diagfast", "diag", "debug")) {
-                    & $tryAdd (Join-Path $proj.FullName $prof)
-                }
-            }
+        try { $rNorm = (Resolve-Path -LiteralPath $Root).Path.TrimEnd('\', '/') } catch { return }
+        if (-not $visitedRoots.Add($rNorm)) { return }
+        Find-MenyooDirsRecursive $rNorm $MaxDepth $visitedRec $found $seen
+    }
+
+    $scanShallowContainer = {
+        param([string]$Root, [int]$ChildDepth = 4)
+        if (-not $Root -or (-not (Test-Path -LiteralPath $Root -PathType Container))) { return }
+        & $tryAdd $Root
+        $kids = @(Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue |
+            Where-Object { (($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) -and ($_.Name -notmatch $skipScanDirRx) } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 30)
+        foreach ($k in $kids) {
+            & $scanRoot $k.FullName $ChildDepth
         }
     }
 
-    # 1. Previously recorded installs from Install-Menyoo.cmd.
+    # 1. Previously recorded installs from Install-Menyoo.cmd (plus depth <= 4 inside their root & parent launcher root).
     $reg = Get-InstallRegistryPath
     if ($reg -and (Test-Path -LiteralPath $reg -PathType Leaf)) {
         foreach ($line in @(Get-Content -LiteralPath $reg -ErrorAction SilentlyContinue)) {
             $t = "$line".Trim()
-            if ($t) { & $tryAdd $t }
-        }
-    }
-
-    # 2. Auto-detect installed engine/launcher folders under %LOCALAPPDATA% (including Programs\) and %APPDATA%.
-    $skipAppRx = '^(Microsoft|Packages|Temp|Programs|Google|Mozilla|NVIDIA|AMD|Intel|Steam|EpicGamesLauncher|CrashDumps|D3DSCache|NuGet|pip|uv|cache|npm|Yarn|Code|Discord|Spotify|Slack|Teams|OneDrive|Antigravity|Cursor|Claude|Windsurf|Python|Git|Common|Docker|Ollama|MenyooDX12)'
-    if ($env:LOCALAPPDATA -and (Test-Path -LiteralPath $env:LOCALAPPDATA -PathType Container)) {
-        foreach ($appDir in @(Get-ChildItem -LiteralPath $env:LOCALAPPDATA -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 80)) {
-            if ($appDir.Name -match $skipAppRx) { continue }
-            & $scanRoot $appDir.FullName
-        }
-        $localProgs = Join-Path $env:LOCALAPPDATA "Programs"
-        if (Test-Path -LiteralPath $localProgs -PathType Container) {
-            foreach ($pDir in @(Get-ChildItem -LiteralPath $localProgs -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 35)) {
-                if ($pDir.Name -match $skipAppRx) { continue }
-                & $scanRoot $pDir.FullName
+            if ($t) {
+                & $tryAdd $t
+                & $scanRoot $t 4
             }
         }
     }
 
-    # 3. Scan %APPDATA% runner folders and inspect config.json / settings.json for companion engine install directories.
+    # 2. Auto-detect installed engine/launcher folders under %LOCALAPPDATA% (including Programs\) and %APPDATA% (cycle-safe depth <= 4).
+    $skipAppRx = '^(Microsoft|Packages|Temp|Programs|Google|Mozilla|NVIDIA|AMD|Intel|Steam|EpicGamesLauncher|CrashDumps|D3DSCache|NuGet|pip|uv|cache|npm|Yarn|Code|Discord|Spotify|Slack|Teams|OneDrive|Antigravity|Cursor|Claude|Windsurf|Python|Git|Common|Docker|Ollama|MenyooDX12|ElevatedDiagnostics|ConnectedDevicesPlatform|Comms|Publishers|SquirrelTemp)'
+    if ($env:LOCALAPPDATA -and (Test-Path -LiteralPath $env:LOCALAPPDATA -PathType Container)) {
+        foreach ($appDir in @(Get-ChildItem -LiteralPath $env:LOCALAPPDATA -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 80)) {
+            if (($appDir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            if ($appDir.Name -match $skipAppRx) { continue }
+            & $scanRoot $appDir.FullName 4
+        }
+        $localProgs = Join-Path $env:LOCALAPPDATA "Programs"
+        if (Test-Path -LiteralPath $localProgs -PathType Container) {
+            foreach ($pDir in @(Get-ChildItem -LiteralPath $localProgs -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 35)) {
+                if (($pDir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                if ($pDir.Name -match $skipAppRx) { continue }
+                & $scanRoot $pDir.FullName 4
+            }
+        }
+    }
+
+    # 3. Scan %APPDATA% runner folders (depth <= 4) and inspect config.json / settings.json for companion engine install directories.
     if ($env:APPDATA -and (Test-Path -LiteralPath $env:APPDATA -PathType Container)) {
         foreach ($appDir in @(Get-ChildItem -LiteralPath $env:APPDATA -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 60)) {
+            if (($appDir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
             if ($appDir.Name -match $skipAppRx) { continue }
-            & $scanRoot $appDir.FullName
+            & $scanRoot $appDir.FullName 4
             foreach ($cfgName in @("config.json", "settings.json")) {
                 $cfgFile = Join-Path $appDir.FullName $cfgName
                 if (Test-Path -LiteralPath $cfgFile -PathType Leaf) {
@@ -3301,7 +3378,7 @@ function Find-InstalledMenyooDirs {
                         foreach ($prop in @("installDir", "install_dir", "workspace", "engineDir", "engine_dir", "runnerDir", "runner_dir", "binDir", "bin_dir")) {
                             $pv = $cj.$prop
                             if ($pv -is [string] -and $pv.Trim() -and (Test-Path -LiteralPath $pv.Trim() -PathType Container)) {
-                                & $scanRoot $pv.Trim()
+                                & $scanRoot $pv.Trim() 4
                             }
                         }
                     } catch {}
@@ -3309,6 +3386,46 @@ function Find-InstalledMenyooDirs {
             }
         }
     }
+
+    # 4. Sibling folders next to the unzipped Release package (catches manual installs in Downloads\, Games\, etc., depth <= 4 per sibling).
+    $repoParent = Split-Path -Parent $RepoRoot
+    if ($repoParent -and (Test-Path -LiteralPath $repoParent -PathType Container)) {
+        & $scanShallowContainer $repoParent 4
+    }
+
+    # 5. Standard user folders (Downloads, Desktop, Documents) and common top-level game/launcher roots (depth <= 4 per folder).
+    if ($env:USERPROFILE) {
+        foreach ($uSub in @("Downloads", "Desktop", "Documents")) {
+            $uDir = Join-Path $env:USERPROFILE $uSub
+            if (Test-Path -LiteralPath $uDir -PathType Container) {
+                & $scanShallowContainer $uDir 4
+            }
+        }
+    }
+    foreach ($topRoot in @("C:\Games", "D:\Games", "C:\LAUNCHERS", "D:\LAUNCHERS")) {
+        if (Test-Path -LiteralPath $topRoot -PathType Container) {
+            & $scanShallowContainer $topRoot 4
+        }
+    }
+
+    # 6. Currently running non-system processes' directories (catches custom drive/folder runners open right now).
+    try {
+        $winDir = if ($env:WINDIR) { $env:WINDIR } else { "C:\Windows" }
+        foreach ($p in @(Get-CimInstance Win32_Process -Property ExecutablePath -ErrorAction SilentlyContinue)) {
+            $ep = $p.ExecutablePath
+            if (-not $ep) { continue }
+            if ($ep.StartsWith("$winDir\", [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            if ($ep -match '^[A-Za-z]:\\(Program Files|Program Files \(x86\)|ProgramData)\\') { continue }
+            $pDir = Split-Path -Parent $ep
+            if ($pDir) {
+                & $scanRoot $pDir 4
+                $pPar = Split-Path -Parent $pDir
+                if ($pPar -and $pPar.Length -gt 3 -and ((Split-Path -Leaf $pDir) -match '^(?i)(bin|bins|x64)$')) {
+                    & $scanRoot $pPar 4
+                }
+            }
+        }
+    } catch {}
 
     return @($found)
 }
@@ -3323,12 +3440,21 @@ function Uninstall-FromGameFolder([string]$Dir, [bool]$AllowPrompt = $false, [bo
         throw "Refusing to uninstall from the Release ZIP staging folder '$Dir'. Pick your game or engine .exe folder instead."
     }
 
-    # If user picked a GUI launcher folder, check whether Menyoo is actually installed in its companion engine folder.
+    # If user picked a GUI launcher folder, check whether Menyoo is actually installed in a deeper engine subfolder (depth <= 4).
     if (-not (Test-HasMenyooInstall $Dir)) {
-        $companions = @(Find-CompanionDx12EngineDirs $Dir | Where-Object { Test-HasMenyooInstall $_.Dir })
-        if ($companions.Count -gt 0) {
-            Write-Host "[Uninstall] Detected Menyoo installation in companion DX12 engine folder: $($companions[0].Dir)" -ForegroundColor Yellow
-            $Dir = $companions[0].Dir
+        $deepHits = New-Object System.Collections.ArrayList
+        $deepSeen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $deepVisited = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        Find-MenyooDirsRecursive $Dir 4 $deepVisited $deepHits $deepSeen $Dir
+        if ($deepHits.Count -gt 0) {
+            Write-Host "[Uninstall] Detected Menyoo installation in nested subfolder: $($deepHits[0])" -ForegroundColor Yellow
+            $Dir = $deepHits[0]
+        } else {
+            $companions = @(Find-CompanionDx12EngineDirs $Dir | Where-Object { Test-HasMenyooInstall $_.Dir })
+            if ($companions.Count -gt 0) {
+                Write-Host "[Uninstall] Detected Menyoo installation in companion DX12 engine folder: $($companions[0].Dir)" -ForegroundColor Yellow
+                $Dir = $companions[0].Dir
+            }
         }
     }
 
@@ -3393,6 +3519,16 @@ function Uninstall-FromGameFolder([string]$Dir, [bool]$AllowPrompt = $false, [bo
             Write-Host "[Uninstall] Restored previous third-party dxgi.dll from backup." -ForegroundColor Yellow
         }
     }
+    $dxgiMenyooBak = "$dstDll.menyoo_backup"
+    if ((Test-Path -LiteralPath $dxgiMenyooBak -PathType Leaf) -and (-not (Test-Path -LiteralPath $dstDll -PathType Leaf))) {
+        Move-Item -LiteralPath $dxgiMenyooBak -Destination $dstDll -Force
+        Write-Host "[Uninstall] Restored previous third-party dxgi.dll from .menyoo_backup." -ForegroundColor Yellow
+    }
+    $verMenyooBak = "$verDll.menyoo_backup"
+    if ((Test-Path -LiteralPath $verMenyooBak -PathType Leaf) -and (-not (Test-Path -LiteralPath $verDll -PathType Leaf))) {
+        Move-Item -LiteralPath $verMenyooBak -Destination $verDll -Force
+        Write-Host "[Uninstall] Restored previous third-party version.dll from .menyoo_backup." -ForegroundColor Yellow
+    }
     if ((Test-Path -LiteralPath $chainMark -PathType Leaf) -and (Test-Path -LiteralPath $chainDll -PathType Leaf) -and (-not (Test-Path -LiteralPath $uwDll -PathType Leaf))) {
         if (-not (Test-Path -LiteralPath $uwDir -PathType Container)) {
             New-Item -ItemType Directory -Path $uwDir -Force | Out-Null
@@ -3443,8 +3579,12 @@ function Uninstall-FromGameFolder([string]$Dir, [bool]$AllowPrompt = $false, [bo
     }
     if ($removedAny) {
         Write-Host "[Uninstall] Cleanly removed Menyoo DX12 from $Dir (game files and saves untouched)." -ForegroundColor Cyan
+        if ((Test-Path -LiteralPath (Join-Path $Dir "mods") -PathType Container) -or ($removedDllSet | Where-Object { $_ -match '(?i)\\mods\\' })) {
+            Write-Host "[Tip] Using a mods\ / ASI loader? Renaming a .dll inside 'mods\' still loads it -- always delete or move backup DLLs completely out of 'mods\' (or set MENYOO_DX12=0 to disable temporarily)." -ForegroundColor Yellow
+        }
     } else {
-        Write-Host "[Uninstall] No Menyoo DX12 files found in $Dir." -ForegroundColor Yellow
+        Write-Host "[Uninstall] No Menyoo DX12 files found in $Dir (checked dxgi.dll, version.dll, mods\MenyooDX12.dll, mods\*.dll/.asi, plugins\*.dll/.asi)." -ForegroundColor Yellow
+        Write-Host "[Tip] Using a mods\ / ASI loader? Renaming a DLL inside 'mods\' still loads it automatically -- delete or move it out of 'mods\' to stop Menyoo from loading." -ForegroundColor Cyan
     }
 
     if (-not $SkipSiblingScan) {
@@ -3459,6 +3599,7 @@ function Uninstall-FromGameFolder([string]$Dir, [bool]$AllowPrompt = $false, [bo
             foreach ($sv in $surviving) {
                 Write-Host "     -> $($sv.DllPath)" -ForegroundColor Cyan
             }
+            Write-Host "   Note (mods\ / ASI loaders): renaming a .dll or .asi inside 'mods\' still loads it -- delete or move it completely out of 'mods\'!" -ForegroundColor Yellow
             Write-Host ""
             $survivingDirs = @($surviving | ForEach-Object { $_.Dir } | Select-Object -Unique)
             if ($AllowPrompt) {
@@ -3482,16 +3623,26 @@ function Uninstall-FromGameFolder([string]$Dir, [bool]$AllowPrompt = $false, [bo
 }
 
 function Invoke-InteractiveUninstall {
-    Write-Host "  Scanning for installed Menyoo DX12 folders..." -ForegroundColor Cyan
+    Write-Host "  Scanning for installed Menyoo DX12 folders (dxgi.dll, version.dll, mods\MenyooDX12.dll)..." -ForegroundColor Cyan
     $detected = @(Find-InstalledMenyooDirs)
     if ($detected.Count -gt 0) {
         Write-Host ""
         Write-Host "  Found Menyoo DX12 installed in:" -ForegroundColor Green
         for ($i = 0; $i -lt $detected.Count; $i++) {
-            Write-Host ("   [{0}] {1}" -f ($i + 1), $detected[$i]) -ForegroundColor White
+            $dPath = $detected[$i]
+            $foundDlls = @(Find-MenyooProxyDllsInDir $dPath | ForEach-Object {
+                if ($_.StartsWith("$dPath\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $_.Substring($dPath.Length + 1)
+                } else {
+                    Split-Path -Leaf $_
+                }
+            })
+            $tag = if ($foundDlls.Count -gt 0) { " ($($foundDlls -join ', '))" } else { "" }
+            Write-Host ("   [{0}] {1}{2}" -f ($i + 1), $dPath, $tag) -ForegroundColor White
         }
         Write-Host "   [A] Uninstall from ALL detected folders above" -ForegroundColor Yellow
         Write-Host "   [B] Browse / pick a different folder" -ForegroundColor Cyan
+        Write-Host "   Note (mods\ / ASI loaders): renaming a DLL inside 'mods\' still loads it -- delete or move it out of 'mods\'!" -ForegroundColor DarkGray
         Write-Host ""
         $pick = (Read-Host "  Press Enter for [1], enter a number, [A]ll, or [B]rowse").Trim()
         if (-not $pick) {
@@ -3516,6 +3667,7 @@ function Invoke-InteractiveUninstall {
 }
 
 function Find-AutoDetectedDx12Targets {
+    $visited = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $results = New-Object System.Collections.ArrayList
     $skipExeRx = '^(menyoo-preview|unins|setup|vc_redist|dxsetup|crashpad|updater|elevat|helper|chrome|msedge|firefox|brave|opera|discord|code|antigravity|obs64|steamwebhelper|explorer|dwm|taskmgr|powershell|pwsh|cmd|wt|conhost|nvidia|nvcontainer|radeon|amdsoftware|radeonsoftware|electron|spotify|teams|slack|zoom|notion|onedrive|searchhost|shellexperiencehost|startmenuexperiencehost|widgets|webview|msedgewebview2|gamebar|runtimebroker|svchost|lsass|csrss|services|blender|gimp|vlc)'
@@ -3528,8 +3680,9 @@ function Find-AutoDetectedDx12Targets {
         if ($norm.Equals($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) { return }
         if ($norm.StartsWith("$RepoRoot\", [System.StringComparison]::OrdinalIgnoreCase)) { return }
         if ((-not $IsUpgradeHint) -and ($norm -match '^[A-Za-z]:\\(Windows|ProgramData|\$Recycle\.Bin|System Volume Information)(\\|$)')) { return }
+        if (-not $visited.Add("$norm|$IsUpgradeHint")) { return }
         if ($seen.Contains($norm)) { return }
-        if ((-not $IsUpgradeHint) -and (Test-IsDesktopLauncherRoot $norm).IsLauncherRoot) { return }
+        if ((-not $IsUpgradeHint) -and (Test-IsDesktopLauncherRoot $norm $true 1).IsLauncherRoot) { return }
         $candExes = @(Get-ChildItem -LiteralPath $norm -Filter "*.exe" -File -ErrorAction SilentlyContinue |
             Where-Object { ($_.Name -notmatch $skipExeRx) -and ($_.Name -notmatch '(?i)(launcher|launcher-setup|setup|installer[^\\]*)\.exe$') } |
             Sort-Object LastWriteTime -Descending |

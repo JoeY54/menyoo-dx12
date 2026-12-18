@@ -981,6 +981,12 @@ fn register_world_api(
             };
             let mut guard = lock_shared(&sh)?;
             guard.world.weather_idx = idx;
+            guard.world.snow_active = matches!(idx, 10..=13);
+            guard.world.rain_level = match idx {
+                6 => 0.65,
+                7 => 0.95,
+                _ => 0.0,
+            };
             let w = guard.world;
             guard.actions.push(ServerAction::SyncWorld {
                 weather_idx: w.weather_idx,
@@ -988,6 +994,16 @@ fn register_world_api(
                 minute: w.minute,
             });
             Ok(idx)
+        })?,
+    )?;
+
+    // world.get_weather() -> weather_idx (-1 if unset)
+    let sh = Arc::clone(shared);
+    tbl.set(
+        "get_weather",
+        lua.create_function(move |_, ()| {
+            let guard = lock_shared(&sh)?;
+            Ok(guard.world.weather_idx)
         })?,
     )?;
 
@@ -1008,6 +1024,16 @@ fn register_world_api(
                 minute: w.minute,
             });
             Ok((h, m))
+        })?,
+    )?;
+
+    // world.get_time() -> (hour, minute, clock_paused)
+    let sh = Arc::clone(shared);
+    tbl.set(
+        "get_time",
+        lua.create_function(move |_, ()| {
+            let guard = lock_shared(&sh)?;
+            Ok((guard.world.hour, guard.world.minute, guard.world.clock_paused))
         })?,
     )?;
 
